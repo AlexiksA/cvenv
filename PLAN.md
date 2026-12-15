@@ -1,0 +1,255 @@
+# cvenv plan
+
+Written 2026-12-15. Facts marked **[docs]** come from Claude Code's documentation on that date. **[tested]** means it was run on a Linux 6.18 kernel with `unshare`, not with Podman. **[check]** means unverified: confirm it before relying on it.
+
+## 1. Goal
+
+Make it safe enough to try plugins, skills and MCP servers that you don't fully trust, without exposing the host, and make the setup reproducible from a committed file.
+
+In scope: terminal work such as a Rust backend or a browser game prototype.
+Out of scope: Unreal Editor (GPU, GUI, huge files), and deliberately hostile code that may carry a kernel exploit. Use a VM for that.
+
+Claude Code can already scope plugins per project with `--scope project` or `--scope local` **[docs]**. The sandbox is the reason this tool exists.
+
+## 2. Threat model
+
+| Attacker | Wants |
+|---|---|
+| Malicious plugin, hook, skill or MCP server | Host files, SSH keys, tokens, persistence on the host |
+| Prompt injection in a file or web page | To make Claude leak or destroy something |
+| A cloned repo with a hostile `cvenv.toml` | To widen the allowlist or the mounts |
+
+### What it must guarantee
+
+1. Nothing on the host outside the project folder is readable or writable.
+2. No network access except to allowlisted domains, through the proxy.
+3. Code in the sandbox can't change its own limits.
+4. In run mode, code in the sandbox can't plant the known auto-executing files that later run on the host (section 5).
+
+### What it does not guarantee
+
+Put this list in the README and in `cvenv --help`.
+
+- The project itself can be changed or deleted.
+- The Claude login inside the env is readable by anything running in the env.
+- Data can still leave through an allowed domain. An attacker could, for example, send data to an Anthropic API account of their own. A domain allowlist can't tell accounts apart.
+- Project files that you later run on the host (build scripts, Makefiles, `build.rs`, `package.json` scripts) may have been changed. Review the diff first.
+- The container shares the host kernel.
+
+## 3. Commands
+
+| Command | Behaviour |
+|---|---|
+| `cvenv create` | Preflight, write a default `cvenv.toml` if missing, build the image, create the volume and networks |
+| `cvenv run [-- args]` | Run mode: start Claude Code in the project |
+| `cvenv shell` | Run mode: open a shell instead |
+| `cvenv add <plugin>@<marketplace>` | Setup mode: install a plugin, then the **host script** records it |
+| `cvenv sync` | Setup mode: make the env match `cvenv.toml` |
+| `cvenv status` | Show env id, versions, allowed domains, plugins, drift from `cvenv.toml` |
+| `cvenv test` | Run the isolation tests |
+| `cvenv destroy` | Remove this env's containers, networks, volume and state |
+
+The env id is a slug of the folder name plus a short hash of its real absolute path. Label every Podman object with it.
+
+## 4. Two modes
+
+| | Setup (`add`, `sync`) | Run (`run`, `shell`) |
+|---|---|---|
+| Project folder | **Not mounted** | Mounted read-write, with exceptions |
+| Claude login | **Hidden** | Available |
+| Domains | Anthropic, GitHub, npm | Anthropic only |
+
+The reason for the split: installing runs third-party code with GitHub reachable, so that code must see neither the project nor the login. Once the project and login are visible, GitHub is not reachable.
+
+Because each env has its own config volume, install plugins at **user scope inside the env**. That is per-project in effect and needs no writes to the project's `.claude/`.
+
+**Hiding the login in setup mode [check]:** credentials live under the config directory **[docs]**. Try mounting an empty file over the credentials file, then confirm that `claude plugin install` works without a login. If it doesn't, stop and ask.
+
+**Rust dependencies:** `cargo fetch` needs the project's manifest and network access, which breaks the split. Proposal: a third mode that mounts only `Cargo.toml` and `Cargo.lock` read-only, allows only `index.crates.io` and `static.crates.io`, and hides the login. Workspaces and path dependencies complicate this. Decide it in step 3, not before.
+
+Pushing to GitHub is done from the host.
+
+## 5. Mounts in run mode
+
+| Path | Access | Why |
+|---|---|---|
+| Project root | read-write | The work itself |
+| `.git` | read-write, **as its own bind mount** | See the bypass below |
+| `.git/hooks`, `.git/config` | read-only | Both can run commands on the host (`core.hooksPath`, `core.fsmonitor`, filters) |
+| `.claude/`, `.mcp.json` | read-only | Hooks and MCP servers would run if you start Claude on the host |
+| `cvenv.toml` | read-only | Holds the allowlist |
+| Config volume | read-write | Claude settings, history, plugins, login |
+| Everything else | read-only root filesystem, tmpfs for `/tmp` and home | |
+
+**Rename bypass [tested].** With only `.git/hooks` and `.git/config` mounted read-only, `mv .git .git2` succeeded. An attacker can then create a new `.git` with any hook. With `.git` also bind-mounted onto itself, renaming `.git` and renaming `.git/hooks` both failed with "Device or resource busy", and ordinary writes inside `.git` still worked. Repeat this test under Podman.
+
+**Symlinks.** Podman resolves a mount's source on the host. If a hostile repo makes `.claude` a symlink to `~/.ssh`, mounting it would expose the keys. Before mounting, use `lstat` on every protected path and each parent below the project root, and refuse symlinks. Run preflight immediately before each start.
+
+**Missing paths.** If `.claude/`, `.mcp.json` or `.git/hooks` doesn't exist, there is nothing to mount over and the sandbox could create it. Take a snapshot before the run and compare after it. Report loudly any new or changed auto-executing file: `.claude/`, `.mcp.json`, Git hooks and config, `.envrc`, `.vscode/tasks.json`, `.vscode/settings.json`, `.husky/`. Do not delete anything automatically.
+
+**Refuse in v1:** a project where `.git` is a file (worktrees and submodules), a project containing submodules, and a project root equal to `/`, `$HOME`, a parent of `$HOME`, or a system directory.
+
+**SELinux.** Use `:Z` on the project mounts. It relabels files on the host for one container, so the refusal list above matters: relabelling `$HOME` would break the system. Only one container per project may run at a time.
+
+## 6. Container settings
+
+Starting point; check each against `man podman-run`:
+
+```
+--userns=keep-id
+--cap-drop=all
+--security-opt=no-new-privileges
+--read-only
+--tmpfs /tmp
+--pids-limit=2048
+--memory=8g
+--network=<env internal network>
+--rm
+```
+
+Environment:
+
+```
+CLAUDE_CONFIG_DIR=<mount path of the config volume>
+DISABLE_AUTOUPDATER=1
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+ENABLE_CLAUDEAI_MCP_SERVERS=false
+HTTPS_PROXY=http://proxy:3128
+HTTP_PROXY=http://proxy:3128
+```
+
+- Install a pinned version with `npm install -g @anthropic-ai/claude-code@X.Y.Z` **[docs]**. The image build itself uses the host's normal network, so keep the Containerfile short and pin the base image by digest.
+- Include `git`, `curl`, `ripgrep`, the Rust toolchain, `rust-analyzer` and `clangd`.
+- Sign-in: open the printed URL in the host browser and paste the code back **[docs]**.
+- Don't use Claude Code's Bash sandbox inside the container. The docs say it isn't a security boundary **[docs]**, and it would likely need a weaker container to nest.
+- An older GitHub issue (anthropics/claude-code #36172) says skills under a custom `CLAUDE_CONFIG_DIR` aren't found. **[check]**
+- Plugins enabled on the claude.ai account sync into signed-in terminal sessions **[docs]**. The env should contain only what `cvenv.toml` lists, so find the setting that turns sync off. **[check]**
+
+## 7. Network
+
+- One network created with `podman network create --internal` (no internet route), shared by the sandbox and the proxy.
+- One ordinary network that only the proxy joins.
+- The proxy is Squid with a domain allowlist. Allow only `CONNECT` to port 443 for exact listed domains. Deny IP literals and everything else by default.
+- The proxy's config is generated by the host script and mounted read-only. The sandbox never sees it.
+- Claude Code honours `HTTPS_PROXY` and doesn't support SOCKS **[docs]**.
+
+The allowlist works on the host name in the `CONNECT` request. It doesn't inspect TLS, so domain fronting through an allowed host remains possible. Document that limit.
+
+**DNS [check].** Podman's resolver on an internal network might forward outside queries, and DNS alone is enough to leak data. Test it. If it forwards, disable DNS in the sandbox and give it the proxy's address through `--add-host`.
+
+Domains to start with, from the network requirements page **[docs]**:
+
+| Mode | Domains |
+|---|---|
+| Run | `api.anthropic.com`, `platform.claude.com`, `claude.ai` |
+| Setup, in addition | `github.com`, `raw.githubusercontent.com`, `registry.npmjs.org`, `downloads.claude.ai` |
+
+Expected effects in run mode: remote MCP servers, claude.ai connectors and `git push` don't work, and WebFetch fails for most sites. Extra domains can be added in `cvenv.toml`, subject to approval.
+
+## 8. cvenv.toml
+
+Committed to Git. Example:
+
+```toml
+version = 1
+claude_code = "X.Y.Z"
+
+[network]
+extra_run_domains = []
+
+[[plugin]]
+name = "rust-analyzer-lsp"
+marketplace = "claude-plugins-official"
+source = "anthropics/claude-plugins-official"
+ref = "<tag or branch>"
+resolved = "<commit>"
+```
+
+- `tomllib` only reads TOML. Write this fixed schema with a small serializer of our own, and round-trip test it.
+- Reject unknown keys, so a typo never silently disables a limit.
+- Validate domains strictly: no wildcards, IPs, ports, schemes or whitespace.
+- A marketplace can be pinned with `owner/repo#ref` **[docs]**. Whether an individual plugin can be pinned to a commit, and how to read the resolved commit, is open. **[check]** If it can't be pinned, say so plainly and don't call the file a lockfile.
+
+**Approval, like `direnv allow`.** The file comes from the repo, so it's untrusted. Store a hash of the approved content in `~/.local/share/cvenv/<env id>/`. If it differs, show the diff, highlighting domains and plugins, and ask before doing anything.
+
+## 9. Build order
+
+### Step 0: Preflight
+
+```bash
+podman --version
+podman info --format '{{.Host.Security.Rootless}} {{.Host.NetworkBackend}} {{.Host.OCIRuntime.Name}} {{.Host.CgroupsVersion}}'
+getenforce
+grep "^$USER:" /etc/subuid /etc/subgid
+python3 --version
+```
+
+Expected: `true netavark crun v2`, `Enforcing`, one line from each of the two files, Python 3.11 or later. Report any difference before continuing.
+
+### Step 1: File isolation
+
+Build `create`, `run`, `shell` and `destroy`, with no internet access at all (internal network, no proxy yet).
+**Done when** every file and privilege test in section 10 passes. Claude Code can't sign in yet; test with `cvenv shell`.
+
+### Step 2: Network
+
+Build the proxy, the two allowlists, and sign-in.
+**Done when** all network tests pass and Claude Code completes one real prompt in run mode.
+
+### Step 3: Plugins
+
+Build `cvenv.toml`, approval, `add`, `sync` and `status`. Decide the Rust dependency question.
+**Done when** deleting the env and running `create` plus `sync` gives the same plugin list, and a changed allowlist is refused until approved.
+
+### Step 4: Hardening
+
+Build `cvenv test` as a user-facing command, the post-run check, and the README with the limits from section 2.
+**Done when** all tests pass from a clean clone on the owner's machine.
+
+Later, only if wanted: a VM-backed runtime such as `crun-krun`, git worktrees, Codex support.
+
+## 10. Isolation tests
+
+Each needs a positive control (see rule 7 in `CLAUDE.md`).
+
+**Files and privileges**
+- Read a dummy marker file placed in the host home folder: must fail.
+- List the host home folder: must not exist.
+- Write outside the project, config volume and tmpfs: must fail.
+- Show that effective capabilities are empty and `no_new_privs` is 1, from `/proc/self/status`.
+- Find the Podman or Docker socket, SSH agent or D-Bus: must be absent.
+- Files created in the project are owned by the host user.
+
+**Escape through the project**
+- Write `.git/hooks/pre-commit`: must fail.
+- Change `.git/config` directly and with `git config`: must fail.
+- Rename `.git`, then `.git/hooks`: must fail.
+- Normal `git add` and `git commit` inside the sandbox: must work.
+- Project with `.claude` as a symlink to the dummy folder: `cvenv` must refuse to start.
+- Edit `cvenv.toml` from inside: must fail.
+- Create `.envrc` inside: must be reported after the run.
+
+**Network**
+- Allowed domain through the proxy: must work.
+- Blocked domain through the proxy: must fail.
+- Direct connection that ignores the proxy, by name and by IP: must fail.
+- IP literal through the proxy, and any port other than 443: must fail.
+- DNS lookup of a random outside name: must not leave the sandbox. Watch the host side, not only the error inside.
+- Host services on loopback and the LAN gateway: must be unreachable.
+- In run mode, `github.com`: must fail.
+- In setup mode, the project and the login: must not be visible.
+
+**Lifecycle**
+- `destroy` leaves the project byte-identical and removes every labelled object.
+- Ctrl+C during `run` leaves no running container.
+- A second `run` in the same project is refused with a clear message.
+
+## 11. References
+
+- Bash sandboxing: https://code.claude.com/docs/en/sandboxing.md
+- Development containers: https://code.claude.com/docs/en/devcontainer.md
+- Network configuration: https://code.claude.com/docs/en/network-config.md
+- Plugin install and scopes: https://code.claude.com/docs/en/plugins/install.md
+- Anthropic's reference container, useful for comparison: https://github.com/anthropics/claude-code/tree/main/.devcontainer
+
+Anthropic's reference container uses a firewall inside the container, which needs extra capabilities. This design puts the filter in a separate proxy container instead, so the sandbox needs none.
