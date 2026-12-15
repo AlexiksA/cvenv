@@ -6,7 +6,8 @@ Read `PLAN.md` before designing or changing anything about mounts, networking, c
 
 ## Status
 
-- Step 0 (preflight) passed on 2026-12-15: Podman 5.8.9, rootless, netavark, crun 1.30, cgroups v2, SELinux Enforcing, subuid/subgid present, Python 3.14.10. Next: step 1.
+- Step 0 (preflight) passed on 2026-12-15: Podman 5.8.9, rootless, netavark, crun 1.30, cgroups v2, SELinux Enforcing, subuid/subgid present, Python 3.14.10.
+- Step 1 (file isolation) done on 2026-12-15, waiting for owner review: `create`, `run`, `shell`, `destroy`, no network. 24 unit tests and 19 isolation tests pass. Deviations from `PLAN.md` are listed under "Step 1 result" there. Next: step 2.
 - Language decided: Python (owner cares only about the finished tool; zero dependencies fits the threat model).
 - Git: `main` holds the baseline; work happens on `dev`.
 - The owner approved the overall approach: one small script, rootless Podman, only the project mounted, a domain allowlist, plugins recorded in a committed file. The details in `PLAN.md` are proposals. If one turns out wrong, say so and propose a change.

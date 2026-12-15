@@ -481,7 +481,7 @@ def cmd_destroy(root):
 
 def cmd_test():
     tests = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
-    return subprocess.run([sys.executable, "-I", "-m", "unittest", "-v", "isolation"],
+    return subprocess.run([sys.executable, "-I", os.path.join(tests, "isolation.py"), "-v"],
                           cwd=tests).returncode
 
 

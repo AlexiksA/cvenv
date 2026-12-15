@@ -91,7 +91,7 @@ Pushing to GitHub is done from the host.
 - Run inside `podman unshare`, `/proc/<pid>/fd/N` works as a source. Podman passes the string to crun unchanged, and the container sees the checked object. But `:Z` silently does not relabel through it.
 - Staged bind (proposal): inside `podman unshare`, open every protected path with `openat` + `O_NOFOLLOW` from a root fd, verify by `fstat`, `mount --bind /proc/self/fd/N` onto a private staging dir under `$XDG_RUNTIME_DIR/cvenv/<env id>/`, then call `podman run` from that same process with the staging paths. Tested: correct object mounted, and `:Z` relabels it.
 - crun's `src-nofollow` (Podman's `no-dereference`) covers only the last component, not parents, so it is not enough on its own.
-- Open: the `:Z` relabel walk below the mount is still path-based. Check whether it follows symlinks, and whether a concurrent swap during the walk can relabel a host file.
+- Resolved in step 1: `cvenv` no longer uses `:Z`; it relabels with an fd-based walk (see step 1 result).
 
 **Missing paths.** If `.claude/`, `.mcp.json` or `.git/hooks` doesn't exist, there is nothing to mount over and the sandbox could create it. Take a snapshot before the run and compare after it. Report loudly any new or changed auto-executing file: `.claude/`, `.mcp.json`, Git hooks and config, `.envrc`, `.vscode/tasks.json`, `.vscode/settings.json`, `.husky/`. Do not delete anything automatically.
 
@@ -200,6 +200,16 @@ Result 2026-12-15: Podman 5.8.9; `true netavark crun v2`; `Enforcing`; subuid an
 
 Build `create`, `run`, `shell` and `destroy`, with no internet access at all (internal network, no proxy yet).
 **Done when** every file and privilege test in section 10 passes. Claude Code can't sign in yet; test with `cvenv shell`.
+
+**Step 1 result (2026-12-15).** All tests pass. Changes from the plan:
+- **No `:Z`.** `cvenv` labels the project itself with `os.fwalk` (holds each dir fd, never follows symlinks, stays on one filesystem), using a fixed MCS pair per env (`--security-opt label=level:...`). That closes the relabel-walk race, and unchanged files are skipped on later runs.
+- **Found while testing:** with `-v link:/x:z`, Podman relabels the symlink itself while crun mounts its target. A target that already has a container-readable label is exposed. The `lstat` refusal is what stops this.
+- **Staged mounts persist** in Podman's pause mount namespace (`podman unshare` always joins it), so `cvenv` unmounts in `finally`, clears stale ones at start, and `destroy` never deletes recursively.
+- Internal network is created with `--disable-dns` for now. Revisit in step 2.
+- Added `--init`. Home is a tmpfs at `/home/cvenv`. `--read-only` keeps Podman's default tmpfs on `/run`, `/tmp`, `/var/tmp`.
+- The image has only git, curl, ripgrep and procps. Claude Code and the Rust toolchain come in step 2, so `cvenv run` cannot start Claude yet.
+- **Deferred to step 4:** if `.claude/`, `.mcp.json` or `.git` is missing, the sandbox can create it (`.git` with live hooks included). The post-run report, `.envrc` and `.vscode/` included, must cover these.
+- Hard-linked files in the project get relabelled through every link, as with `:Z`.
 
 ### Step 2: Network
 
