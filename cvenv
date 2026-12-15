@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""cvenv: one isolated Claude Code environment per project, in a rootless Podman sandbox.
+
+What it does NOT guarantee:
+  - The project itself can be changed or deleted.
+  - The Claude login inside the env is readable by anything running in the env.
+  - Data can still leave through an allowed domain (step 2).
+  - Project files you later run on the host (build scripts, Makefiles, build.rs,
+    package.json scripts) may have been changed. Review the diff first.
+  - The container shares the host kernel.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+BASE_IMAGE = ("docker.io/amd64/debian@sha256:"
+              "cbf8265354113149316f407bb7ab34b5be0881eb7f15db9aa2b4885ee898291f")
+CONTAINERFILE = f"""FROM {BASE_IMAGE}
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep procps \\
+ && rm -rf /var/lib/apt/lists/*
+"""
+DEFAULT_TOML = "version = 1\n\n[network]\nextra_run_domains = []\n"
+LABEL_KEY = "cvenv.env"
+WORKDIR = "/work"
+HOME_IN = "/home/cvenv"
+CONFIG_IN = "/config"
+
+# Paths that are mounted read-only over the project, as (staging name, relative path,
+# container path, kind, required). kind "d" = directory, "f" = regular file.
+PROTECTED = [
+    ("git", ".git", ".git", "d", False),          # own bind: blocks renaming .git
+    ("hooks", ".git/hooks", ".git/hooks", "d", True),
+    ("gitconfig", ".git/config", ".git/config", "f", True),
+    ("claude", ".claude", ".claude", "d", False),
+    ("mcp", ".mcp.json", ".mcp.json", "f", False),
+    ("toml", "cvenv.toml", "cvenv.toml", "f", True),
+]
+READ_WRITE = {"git"}
+SYSTEM_DIRS = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc",
+               "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"]
+HOME_SECRETS = [".ssh", ".gnupg", ".config", ".claude", ".local", ".mozilla", ".pki",
+                ".aws", ".kube", ".docker", ".password-store", ".cache"]
+
+
+class CvenvError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- identity
+
+def env_id(root):
+    slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(root).lower()).strip("-")[:32] or "env"
+    return f"{slug}-{hashlib.sha256(root.encode()).hexdigest()[:10]}"
+
+
+def mcs_level(eid):
+    """A stable pair of MCS categories per env, so the label survives between runs."""
+    h = hashlib.sha256(b"cvenv-mcs:" + eid.encode()).digest()
+    a = int.from_bytes(h[:4], "big") % 1024
+    b = int.from_bytes(h[4:8], "big") % 1023
+    b = b + 1 if b >= a else b
+    a, b = sorted((a, b))
+    return f"s0:c{a},c{b}"
+
+
+def names(eid):
+    return {"image": f"localhost/cvenv-{eid}:latest", "container": f"cvenv-{eid}",
+            "network": f"cvenv-{eid}-int", "volume": f"cvenv-{eid}-config"}
+
+
+def state_dir(eid):
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local/share")
+    return os.path.join(base, "cvenv", eid)
+
+
+def stage_dir(eid):
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if not rt or not os.path.isabs(rt):
+        raise CvenvError("XDG_RUNTIME_DIR is not set; cannot create a private staging dir")
+    st = os.lstat(rt)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise CvenvError(f"{rt} is not a private directory owned by you")
+    return os.path.join(rt, "cvenv", eid, "stage")
+
+
+# ---------------------------------------------------------------- checks
+
+def check_root(root, home=None):
+    """Refuse project roots whose relabel or mount would hurt the host."""
+    home = os.path.realpath(home or os.path.expanduser("~"))
+    if not os.path.isabs(root) or root != os.path.normpath(root):
+        raise CvenvError(f"project path must be absolute and normalised: {root!r}")
+    if root == "/" or root == home or home.startswith(root.rstrip("/") + "/"):
+        raise CvenvError(f"refusing {root}: it is / , your home folder or a parent of it")
+    if root == "/tmp" or root == "/var/tmp":
+        raise CvenvError(f"refusing {root}: shared temporary directory")
+    for d in SYSTEM_DIRS:
+        if root == d or root.startswith(d + "/"):
+            raise CvenvError(f"refusing {root}: inside system directory {d}")
+    for s in HOME_SECRETS:
+        p = os.path.join(home, s)
+        if root == p or root.startswith(p + "/"):
+            raise CvenvError(f"refusing {root}: inside {p}")
+
+
+def open_root(root):
+    fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise CvenvError(f"{root} is not a directory")
+    return fd
+
+
+def open_nofollow(root_fd, rel):
+    """Open rel below root_fd one component at a time without following any symlink.
+    Returns an O_PATH fd, or None if a component is missing. Raises on symlinks."""
+    fd = os.dup(root_fd)
+    try:
+        parts = rel.split("/")
+        for i, part in enumerate(parts):
+            try:
+                nfd = os.open(part, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            os.close(fd)
+            fd = nfd
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISLNK(mode):
+                raise CvenvError(f"refusing to start: {'/'.join(parts[:i + 1])} is a symlink")
+            if i < len(parts) - 1 and not stat.S_ISDIR(mode):
+                raise CvenvError(f"refusing to start: {'/'.join(parts[:i + 1])} is not a directory")
+        res, fd = fd, -1
+        return res
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def collect_protected(root_fd):
+    """Verify the protected paths and return {stage name: fd} for those present."""
+    if open_nofollow(root_fd, ".gitmodules") is not None:
+        raise CvenvError("refusing to start: projects with submodules are not supported in v1")
+    out = {}
+    try:
+        for name, rel, _, kind, required in PROTECTED:
+            if rel.startswith(".git/") and "git" not in out:
+                continue
+            fd = open_nofollow(root_fd, rel)
+            if fd is None:
+                if required:
+                    hint = " (run 'cvenv create')" if rel == "cvenv.toml" else ""
+                    raise CvenvError(f"refusing to start: {rel} is missing{hint}")
+                continue
+            out[name] = fd
+            mode = os.fstat(fd).st_mode
+            ok = stat.S_ISDIR(mode) if kind == "d" else stat.S_ISREG(mode)
+            if not ok:
+                if rel == ".git":
+                    raise CvenvError("refusing to start: .git is not a directory "
+                                     "(worktrees and submodules are not supported in v1)")
+                raise CvenvError(f"refusing to start: {rel} must be a "
+                                 f"{'directory' if kind == 'd' else 'regular file'}")
+    except BaseException:
+        for fd in out.values():
+            os.close(fd)
+        raise
+    return out
+
+
+def preflight():
+    def podman_info(fmt):
+        r = run_podman(["info", "--format", fmt], check=False)
+        if r.returncode != 0:
+            raise CvenvError(f"podman info failed: {r.stderr.strip()}")
+        return r.stdout.strip()
+    got = podman_info("{{.Host.Security.Rootless}} {{.Host.NetworkBackend}} "
+                      "{{.Host.OCIRuntime.Name}} {{.Host.CgroupsVersion}}")
+    if got != "true netavark crun v2":
+        raise CvenvError(f"need rootless podman with netavark, crun and cgroups v2; got: {got}")
+    try:
+        with open("/sys/fs/selinux/enforce") as f:
+            enforcing = f.read().strip() == "1"
+    except OSError:
+        enforcing = False
+    if not enforcing:
+        raise CvenvError("SELinux must be enforcing")
+    if os.getuid() == 0:
+        raise CvenvError("do not run cvenv as root")
+
+
+# ---------------------------------------------------------------- podman helpers
+
+def run_podman(args, check=True, **kw):
+    kw.setdefault("capture_output", True)
+    kw.setdefault("text", True)
+    r = subprocess.run(["podman", *args], **kw)
+    if check and r.returncode != 0:
+        err = (r.stderr or "").strip() if kw.get("capture_output") else ""
+        raise CvenvError(f"podman {args[0]} failed (rc={r.returncode}): {err}")
+    return r
+
+
+def exists(kind, name):
+    return run_podman([kind, "exists", name], check=False).returncode == 0
+
+
+def ls_labelled(eid):
+    flt = f"label={LABEL_KEY}={eid}"
+    def q(args):
+        out = run_podman(args).stdout.split()
+        return sorted(set(out))
+    return {
+        "containers": q(["ps", "-a", "--filter", flt, "--format", "{{.Names}}"]),
+        "networks": q(["network", "ls", "--filter", flt, "--format", "{{.Name}}"]),
+        "volumes": q(["volume", "ls", "--filter", flt, "--format", "{{.Name}}"]),
+        "images": q(["images", "--filter", flt, "--format", "{{.ID}}"]),
+    }
+
+
+# ---------------------------------------------------------------- SELinux
+
+def selinux_label(eid):
+    return f"system_u:object_r:container_file_t:{mcs_level(eid)}"
+
+
+def relabel_tree(root_fd, label):
+    """Label the project for this env's container, without following symlinks and without
+    re-resolving names: every directory is held open while its entries are labelled.
+    Stays on the project's filesystem. Returns the number of entries changed."""
+    want = label.encode()
+    dev = os.fstat(root_fd).st_dev
+    changed = 0
+
+    def setlabel(path, follow):
+        nonlocal changed
+        try:
+            cur = os.getxattr(path, "security.selinux", follow_symlinks=follow).rstrip(b"\0")
+        except OSError:
+            cur = b""
+        if cur != want:
+            os.setxattr(path, "security.selinux", want, follow_symlinks=follow)
+            changed += 1
+
+    setlabel(f"/proc/self/fd/{root_fd}", True)
+    for _, dirnames, filenames, dfd in os.fwalk(".", dir_fd=root_fd, follow_symlinks=False):
+        keep = []
+        for d in dirnames:
+            if os.stat(d, dir_fd=dfd, follow_symlinks=False).st_dev == dev:
+                keep.append(d)
+        dirnames[:] = keep
+        for n in keep + filenames:
+            setlabel(f"/proc/self/fd/{dfd}/{n}", False)
+    return changed
+
+
+# ---------------------------------------------------------------- staging (inside podman unshare)
+
+def _mountpoints_under(prefix):
+    res = []
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            mp = line.split()[4]
+            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), mp)
+            if mp == prefix or mp.startswith(prefix + "/"):
+                res.append(mp)
+    return res
+
+
+def unstage(sdir):
+    # Deepest first; repeat because one path can carry stacked mounts.
+    for _ in range(10):
+        mps = sorted(_mountpoints_under(sdir), key=len, reverse=True)
+        if not mps:
+            return
+        for mp in mps:
+            subprocess.run(["umount", mp], capture_output=True)
+    raise CvenvError(f"could not unmount staging mounts under {sdir}")
+
+
+def stage(sdir, fds):
+    """Bind each verified fd onto a private staging path. The kernel resolves
+    /proc/self/fd/N to the open object, so a later swap in the project has no effect."""
+    unstage(sdir)
+    staged = {}
+    for name, fd in fds.items():
+        target = os.path.join(sdir, name)
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            os.makedirs(target, mode=0o700, exist_ok=True)
+        elif not os.path.exists(target):
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        r = subprocess.run(["mount", "--bind", f"/proc/self/fd/{fd}", target],
+                           pass_fds=(fd,), capture_output=True, text=True)
+        if r.returncode != 0:
+            unstage(sdir)
+            raise CvenvError(f"staging bind of {name} failed: {r.stderr.strip()}")
+        got = os.stat(target, follow_symlinks=False)
+        if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+            unstage(sdir)
+            raise CvenvError(f"staging check failed for {name}")
+        staged[name] = target
+    return staged
+
+
+# ---------------------------------------------------------------- run args
+
+def run_args(eid, staged, cmd, tty):
+    n = names(eid)
+    args = ["run", "--rm", "--name", n["container"], "--label", f"{LABEL_KEY}={eid}",
+            "--init", "--userns=keep-id", "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+            f"--security-opt=label=level:{mcs_level(eid)}",
+            "--read-only", "--tmpfs", "/tmp",
+            "--mount", f"type=tmpfs,destination={HOME_IN},tmpfs-mode=0700,U=true",
+            "--pids-limit=2048", "--memory=8g",
+            f"--network={n['network']}",
+            "-v", f"{n['volume']}:{CONFIG_IN}:Z,U",
+            "-e", f"HOME={HOME_IN}", "-e", f"CLAUDE_CONFIG_DIR={CONFIG_IN}",
+            "-e", "DISABLE_AUTOUPDATER=1",
+            "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            "-e", "ENABLE_CLAUDEAI_MCP_SERVERS=false",
+            "-v", f"{staged['root']}:{WORKDIR}"]
+    for name, _, dest, _, _ in PROTECTED:
+        if name in staged:
+            mode = "" if name in READ_WRITE else ":ro"
+            args += ["-v", f"{staged[name]}:{WORKDIR}/{dest}{mode}"]
+    args += ["-w", WORKDIR]
+    if tty:
+        args += ["-it"]
+    return args + [n["image"], *cmd]
+
+
+def inner(mode, root, cmd):
+    """Runs inside `podman unshare`: verify, label, stage and start the container."""
+    check_root(root)
+    eid = env_id(root)
+    root_fd = open_root(root)
+    fds = collect_protected(root_fd)
+    fds["root"] = root_fd
+    relabel_tree(root_fd, selinux_label(eid))
+    sdir = stage_dir(eid)
+    try:
+        staged = stage(sdir, fds)
+        for fd in fds.values():
+            os.close(fd)
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        full = (["claude", *cmd] if mode == "run" else ["bash", *cmd])
+        return run_podman(run_args(eid, staged, full, tty), check=False,
+                          capture_output=False).returncode
+    finally:
+        unstage(sdir)
+
+
+# ---------------------------------------------------------------- commands
+
+def project_root():
+    root = os.path.realpath(os.getcwd())
+    check_root(root)
+    return root
+
+
+def cmd_create(root):
+    preflight()
+    eid = env_id(root)
+    n = names(eid)
+    root_fd = open_root(root)
+    try:
+        try:
+            fd = os.open("cvenv.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o644, dir_fd=root_fd)
+            with os.fdopen(fd, "w") as f:
+                f.write(DEFAULT_TOML)
+            print("wrote cvenv.toml")
+        except FileExistsError:
+            pass
+    finally:
+        os.close(root_fd)
+    os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
+    os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
+    ctx = os.path.join(state_dir(eid), "build")      # empty context we own
+    os.makedirs(ctx, mode=0o700, exist_ok=True)
+    print(f"building image {n['image']} ...")
+    r = run_podman(["build", "--label", f"{LABEL_KEY}={eid}", "-t", n["image"], "-f", "-", ctx],
+                   check=False, input=CONTAINERFILE, capture_output=False)
+    if r.returncode != 0:
+        raise CvenvError("image build failed")
+    if not exists("volume", n["volume"]):
+        run_podman(["volume", "create", "--label", f"{LABEL_KEY}={eid}", n["volume"]])
+    if not exists("network", n["network"]):
+        run_podman(["network", "create", "--internal", "--disable-dns",
+                    "--label", f"{LABEL_KEY}={eid}", n["network"]])
+    print(f"env {eid} ready")
+    return 0
+
+
+def cmd_start(mode, root, cmd):
+    preflight()
+    eid = env_id(root)
+    n = names(eid)
+    for kind, key in (("image", "image"), ("volume", "volume"), ("network", "network")):
+        if not exists(kind, n[key]):
+            raise CvenvError(f"{kind} {n[key]} is missing: run 'cvenv create'")
+    os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
+    os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
+    lock = open(os.path.join(state_dir(eid), "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise CvenvError("this env is already running (one run per project at a time)")
+    if exists("container", n["container"]):
+        raise CvenvError(f"container {n['container']} already exists; is another run active?")
+    # Ctrl+C goes to the container; we must survive it to clean up staging mounts.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
+            "_inner", mode, root, "--", *cmd]
+    return subprocess.run(argv).returncode
+
+
+def cmd_destroy(root):
+    eid = env_id(root)
+    objs = ls_labelled(eid)
+    dirs = [d for d in (state_dir(eid), os.path.dirname(stage_dir(eid))) if os.path.isdir(d)]
+    if not any(objs.values()) and not dirs:
+        print(f"nothing to remove for env {eid}")
+        return 0
+    print(f"env {eid} — will remove:")
+    for k, v in objs.items():
+        for x in v:
+            print(f"  {k[:-1]:9} {x}")
+    for d in dirs:
+        print(f"  state     {d}")
+    print("The project folder is not touched.")
+    if input("Remove these? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("aborted")
+        return 1
+    for c in objs["containers"]:
+        run_podman(["rm", "-f", c])
+    for v in objs["volumes"]:
+        run_podman(["volume", "rm", v])
+    for net in objs["networks"]:
+        run_podman(["network", "rm", net])
+    for i in objs["images"]:
+        run_podman(["rmi", "-f", i])
+    sdir = stage_dir(eid)
+    if os.path.isdir(sdir):
+        # Staging mounts live in podman's namespace; unmount there, then remove only
+        # the empty stubs we created. Never a recursive delete: a stale bind would
+        # point into the project.
+        r = subprocess.run(["podman", "unshare", sys.executable, "-I",
+                            os.path.abspath(__file__), "_unstage", sdir])
+        if r.returncode != 0:
+            raise CvenvError("could not clear staging mounts; nothing more removed")
+        for name in [p[0] for p in PROTECTED] + ["root"]:
+            p = os.path.join(sdir, name)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.rmdir(p)
+            elif os.path.lexists(p):
+                if os.path.getsize(p) != 0:
+                    raise CvenvError(f"{p} is not an empty stub; stopping")
+                os.unlink(p)
+        os.rmdir(sdir)
+        os.rmdir(os.path.dirname(sdir))
+    sd = state_dir(eid)
+    if os.path.isdir(sd):
+        for name in ("lock",):
+            if os.path.lexists(os.path.join(sd, name)):
+                os.unlink(os.path.join(sd, name))
+        if os.path.isdir(os.path.join(sd, "build")):
+            os.rmdir(os.path.join(sd, "build"))
+        os.rmdir(sd)
+    print("removed")
+    return 0
+
+
+def cmd_test():
+    tests = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
+    return subprocess.run([sys.executable, "-I", "-m", "unittest", "-v", "isolation"],
+                          cwd=tests).returncode
+
+
+USAGE = """usage: cvenv <command> [-- args]
+  create        preflight, write default cvenv.toml, build image, create volume and network
+  run [-- a]    start Claude Code in the project (run mode)
+  shell [-- a]  open bash in the project instead (args go to bash)
+  destroy       remove this env's containers, network, volume, image and state
+  test          run the isolation tests
+""" + (__doc__ or "").split("\n", 2)[2]
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    extra = rest[rest.index("--") + 1:] if "--" in rest else []
+    if cmd == "_inner":
+        return inner(rest[0], rest[1], extra)
+    if cmd == "_unstage":
+        unstage(rest[0])
+        return 0
+    if cmd == "test":
+        return cmd_test()
+    if cmd not in ("create", "run", "shell", "destroy"):
+        print(USAGE, file=sys.stderr)
+        return 2
+    root = project_root()
+    if cmd == "create":
+        return cmd_create(root)
+    if cmd == "destroy":
+        return cmd_destroy(root)
+    return cmd_start(cmd, root, extra)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except CvenvError as e:
+        print(f"cvenv: error: {e}", file=sys.stderr)
+        sys.exit(1)
