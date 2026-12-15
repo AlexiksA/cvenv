@@ -216,6 +216,14 @@ Build `create`, `run`, `shell` and `destroy`, with no internet access at all (in
 Build the proxy, the two allowlists, and sign-in.
 **Done when** all network tests pass and Claude Code completes one real prompt in run mode.
 
+**Step 2 result (2026-12-15).** Changes and findings:
+- Claude Code 2.1.348 is installed with npm (the docs still support it, Node 18+; Debian ships 20.19). The image also has rustc, cargo, rust-analyzer 1.85 and clangd 19 from Debian. Added `DISABLE_UPDATES=1` (blocks `claude update` too), `DISABLE_TELEMETRY=1` and `DISABLE_ERROR_REPORTING=1`.
+- The run allowlist is unchanged from section 7. The docs list more sign-in hosts (`claude.com`, hCaptcha, Cloudflare), but only the host browser opens those.
+- Squid 6.13 runs as user `proxy` with no capabilities, a read-only root and no cache. The rules are: CONNECT only, port 443 only, no IP literals (`dstdomain -n`, so no reverse DNS), exact names only, and no private or loopback destinations after resolution.
+- The sandbox has `--dns=none` plus `--add-host proxy:<ip>`. The base image ships its own `/etc/resolv.conf` (1.1.1.1), but with no route it can't be used, and `test_n5` captures traffic in the rootless netns to show that no query leaves.
+- The proxy's ordinary bridge network reached a host service through `host.containers.internal` in one observation, then didn't in later runs. The proxy must refuse such targets itself, and `test_n6` and `test_n7` attack that.
+- Upper case and a trailing dot (`API.anthropic.com.`) count as the same host, so they are allowed. That is correct, not a bypass.
+
 ### Step 3: Plugins
 
 Build `cvenv.toml`, approval, `add`, `sync` and `status`. Decide the Rust dependency question.
