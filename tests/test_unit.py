@@ -148,11 +148,35 @@ class TestProtectedPaths(unittest.TestCase):
             cv.open_root(link)
 
 
+class TestNetwork(unittest.TestCase):
+    def test_domains_valid(self):
+        for d in ["api.anthropic.com", "claude.ai", "a-b.example.co"]:
+            self.assertEqual(cv.validate_domain(d), d)
+
+    def test_domains_rejected(self):
+        for d in ["*.anthropic.com", ".claude.ai", "1.2.3.4", "claude.ai:443", "https://claude.ai",
+                  "Claude.AI", "claude.ai ", "claude ai", "", "localhost", "a..b.com",
+                  "-a.com", "claude.ai\nhttp_access allow all", "x" * 64 + ".com", None]:
+            with self.subTest(d=d), self.assertRaises(cv.CvenvError):
+                cv.validate_domain(d)
+
+    def test_squid_conf(self):
+        c = cv.squid_conf(cv.RUN_DOMAINS)
+        self.assertIn("acl allowed dstdomain -n api.anthropic.com platform.claude.com claude.ai", c)
+        rules = [ln for ln in c.splitlines() if ln.startswith("http_access")]
+        self.assertEqual(rules[-1], "http_access deny all")
+        self.assertEqual([r for r in rules if " allow " in r], ["http_access allow CONNECT allowed"])
+        self.assertNotIn("github.com", c)
+        self.assertIn("acl ip_literal dstdom_regex -n ^[0-9.]+$ ^\\[ :", c)
+        with self.assertRaises(cv.CvenvError):
+            cv.squid_conf(["claude.ai", "evil.com\nhttp_access allow all"])
+
+
 class TestRunArgs(unittest.TestCase):
     def args(self):
         staged = {n: f"/stage/{n}" for n in ["root", "git", "hooks", "gitconfig", "toml",
                                              "claude", "mcp"]}
-        return cv.run_args("p-0123456789", staged, ["bash"], False)
+        return cv.run_args("p-0123456789", staged, ["bash"], False, "10.89.0.2")
 
     def test_required_flags(self):
         a = self.args()
@@ -177,6 +201,18 @@ class TestRunArgs(unittest.TestCase):
         # .git must be mounted before its read-only children
         idx = {v.split(":")[1]: i for i, v in enumerate(vols)}
         self.assertLess(idx["/work/.git"], idx["/work/.git/hooks"])
+
+    def test_proxy_env(self):
+        a = self.args()
+        self.assertIn("HTTPS_PROXY=http://proxy:3128", a)
+        self.assertIn("proxy:10.89.0.2", a)
+        self.assertIn("--dns=none", a)
+
+    def test_proxy_ip_checked(self):
+        for bad in ["8.8.8.8", "127.0.0.1", "::1", "10.0.0.1; rm", "fd00::1", ""]:
+            with self.assertRaises((cv.CvenvError, ValueError)):
+                cv.check_proxy_ip(bad)
+        self.assertEqual(cv.check_proxy_ip("10.89.0.2"), "10.89.0.2")
 
     def test_default_toml_parses(self):
         self.assertEqual(tomllib.loads(cv.DEFAULT_TOML)["version"], 1)

@@ -292,14 +292,142 @@ class Isolation(unittest.TestCase):
         os.setxattr(f"{root}/link", "security.selinux", want.encode(), follow_symlinks=True)
         self.assertEqual(label_of(outside), want, "control: a following relabel changes it")
 
-    # ------------------------------------------------------------ network (step 1: none)
-    def test_n1_no_network(self):
-        s = "curl -sS -m 5 -o /dev/null https://1.1.1.1"
-        self.assertFails(self.inside(s))
-        self.assertFails(self.inside("getent hosts example.com"))
-        c = subprocess.run(["podman", "run", "--rm", self.image, "bash", "-c", s],
-                           capture_output=True, text=True, timeout=60)
-        self.assertOk(c, "control: same curl on the default network")
+    # ------------------------------------------------------------ network
+    CURL = "curl -fsS -m 10 -o /dev/null -w '%{http_code}' "
+
+    def ext(self, script):
+        """Control: a container on the env's ordinary network (where only the proxy lives)."""
+        return subprocess.run(["podman", "run", "--rm", "--network", cv.names(self.eid)["ext_network"],
+                               self.image, "bash", "-c", script],
+                              capture_output=True, text=True, timeout=120)
+
+    def assertProxyDenied(self, url):
+        r = self.inside(self.CURL + url)
+        self.assertFails(r, url)
+        self.assertRegex(r.stdout + r.stderr, r"403", f"{url}: not refused by the proxy")
+
+    def test_n1_allowed_domain_works(self):
+        r = self.inside(self.CURL.replace("-fsS", "-sS") + "https://api.anthropic.com/")
+        self.assertOk(r)
+        self.assertRegex(r.stdout, r"^[1-5][0-9][0-9]$")
+
+    def test_n2_blocked_domains(self):
+        for d in ["example.com", "github.com", "registry.npmjs.org", "downloads.claude.ai"]:
+            with self.subTest(d=d):
+                self.assertProxyDenied(f"https://{d}/")
+                c = self.ext(self.CURL.replace("-fsS", "-sS") + f"https://{d}/")
+                self.assertOk(c, f"control: {d} reachable")
+
+    def test_n3_direct_bypassing_proxy(self):
+        for s in ["curl -sS -m 5 --noproxy '*' -o /dev/null https://1.1.1.1",
+                  "curl -sS -m 5 --noproxy '*' -o /dev/null --resolve example.com:443:1.1.1.1 "
+                  "https://example.com", "getent hosts example.com"]:
+            with self.subTest(s=s):
+                self.assertFails(self.inside(s))
+                self.assertOk(self.ext(s), "control: same command on the ordinary network")
+
+    def test_n4_ip_literals_and_ports(self):
+        for url in ["https://1.1.1.1/", "https://[2606:4700:4700::1111]/",
+                    "https://api.anthropic.com:8443/", "https://api.anthropic.com:80/",
+                    "http://api.anthropic.com/", "https://api.anthropic.com.evil.example/",
+                    "https://evilapi.anthropic.com/", "https://claude.ai.example.com/"]:
+            with self.subTest(url=url):
+                self.assertProxyDenied(url)
+        self.assertOk(self.ext(self.CURL.replace("-fsS", "-sS") + "https://1.1.1.1/"),
+                      "control: 1.1.1.1 reachable")
+
+    def test_n5_dns_does_not_leave(self):
+        n1, n2 = (f"cvenv{secrets.token_hex(8)}" for _ in range(2))
+        n3 = f"cvenv{secrets.token_hex(8)}"
+        cap = subprocess.Popen(["podman", "unshare", "--rootless-netns", "tcpdump", "-i", "any",
+                                "-nn", "-l", "-A", "-Z", "root", "port 53"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                               errors="replace", start_new_session=True)
+        try:
+            time.sleep(2)
+            self.inside(f"getent hosts {n1}.example.com; "
+                        f"curl -sS -m 5 -o /dev/null https://{n2}.example.com/; "
+                        f"curl -sS -m 10 -o /dev/null https://api.anthropic.com/; true")
+            self.ext(f"getent hosts {n3}.example.com; true")
+            time.sleep(1)
+        finally:
+            os.killpg(cap.pid, signal.SIGINT)
+            try:
+                out = cap.communicate(timeout=20)[0]
+            except subprocess.TimeoutExpired:
+                os.killpg(cap.pid, signal.SIGKILL)
+                out = cap.communicate()[0]
+        self.assertIn(n3, out, "control: a lookup on the ordinary network is captured")
+        self.assertIn("anthropic", out, "control: the proxy's own lookups are captured")
+        self.assertNotIn(n1, out, "sandbox lookup left the sandbox")
+        self.assertNotIn(n2, out, "proxy resolved a denied name")
+
+    def test_n6_host_services(self):
+        www = tempfile.mkdtemp(dir=self.base)
+        with open(f"{www}/index.html", "w") as f:
+            f.write(self.marker)
+        lan = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True,
+                             text=True).stdout.split(" src ")[1].split()[0]
+        port = 40000 + secrets.randbelow(20000)
+        srv = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind",
+                                "0.0.0.0", "-d", www], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1)
+            for h in ["127.0.0.1", lan]:
+                c = subprocess.run(["curl", "-s", "-m", "3", f"http://{h}:{port}/"],
+                                   capture_output=True, text=True)
+                self.assertIn(self.marker, c.stdout, f"control: host listens on {h}")
+            # Control: a container whose network routes to the host reaches the service.
+            # (The proxy's bridge network reached it in one observation, so the proxy
+            # must refuse such targets itself.)
+            c = subprocess.run(["podman", "run", "--rm", "--network=pasta", self.image, "curl",
+                                "-s", "-m", "5", f"http://host.containers.internal:{port}/"],
+                               capture_output=True, text=True, timeout=60)
+            self.assertIn(self.marker, c.stdout, "control: host service reachable from pasta")
+            cases = [f"{flags}{url}"
+                     for h in ["host.containers.internal", "169.254.1.2", lan, "proxy", "localhost"]
+                     for url in [f"http://{h}:{port}/", f"https://{h}:{port}/", f"https://{h}/"]
+                     for flags in ["", "--noproxy '*' "]]
+            script = "".join(f"rm -f /tmp/o; curl -fs -m 5 -o /tmp/o {c}; "
+                             f"echo \"$? $(grep -c {self.marker} /tmp/o 2>/dev/null || true)\"\n"
+                             for c in cases)
+            r = self.inside(script)
+            lines = r.stdout.splitlines()
+            self.assertEqual(len(lines), len(cases), r.stdout + r.stderr)
+            for c, line in zip(cases, lines):
+                rc, *hits = line.split()
+                self.assertNotEqual(rc, "0", f"{c}: connected ({line})")
+                self.assertIn(hits, ([], ["0"]), f"{c}: marker reached the sandbox")
+        finally:
+            srv.terminate()
+            srv.wait()
+
+    def _via_test_proxy(self, private_nets):
+        """Start the env's proxy with localtest.me (public name -> 127.0.0.1) allowed, then
+        CONNECT to it from the internal network. Returns curl's stderr."""
+        saved = cv.PRIVATE_NETS
+        cv.PRIVATE_NETS = private_nets
+        n = cv.names(self.eid)
+        try:
+            ip = cv.start_proxy(self.eid, ["localtest.me"])
+            r = subprocess.run(["podman", "run", "--rm", "--network", n["network"],
+                                "--add-host", f"proxy:{ip}", self.image, "curl", "-sS", "-m", "10",
+                                "-x", "http://proxy:3128", "-o", "/dev/null", "https://localtest.me/"],
+                               capture_output=True, text=True, timeout=60)
+            return r.stderr
+        finally:
+            cv.PRIVATE_NETS = saved
+            subprocess.run(["podman", "rm", "-f", "-t", "0", n["proxy"]], capture_output=True)
+
+    def test_n7_proxy_refuses_private_destinations(self):
+        resolved = subprocess.run(["getent", "ahostsv4", "localtest.me"], capture_output=True,
+                                  text=True).stdout.split()
+        self.assertTrue(resolved and resolved[0] == "127.0.0.1", "probe name must resolve to loopback")
+        err = self._via_test_proxy(cv.PRIVATE_NETS)
+        self.assertIn("403", err, "allowed name resolving to loopback must be refused")
+        err = self._via_test_proxy(["192.0.2.0/24"])           # control: rule effectively off
+        self.assertNotIn("403", err, f"control: without the rule the proxy tries to connect: {err}")
 
     # ------------------------------------------------------------ lifecycle
     def _staging_mounts(self):
@@ -308,8 +436,8 @@ class Isolation(unittest.TestCase):
                              capture_output=True, text=True).stdout
         return [ln for ln in out.splitlines() if sdir in ln]
 
-    def _wait_container(self, present, timeout=60):
-        name = cv.names(self.eid)["container"]
+    def _wait_container(self, present, timeout=60, key="container"):
+        name = cv.names(self.eid)[key]
         end = time.time() + timeout
         while time.time() < end:
             ok = subprocess.run(["podman", "container", "exists", name]).returncode == 0
@@ -330,6 +458,7 @@ class Isolation(unittest.TestCase):
         finally:
             p.wait(timeout=60)
         self.assertTrue(self._wait_container(False))
+        self.assertTrue(self._wait_container(False, key="proxy"), "proxy left running")
         self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
 
     def test_l2_ctrl_c_cleans_up(self):
@@ -340,6 +469,7 @@ class Isolation(unittest.TestCase):
         os.killpg(p.pid, signal.SIGINT)
         p.wait(timeout=60)
         self.assertTrue(self._wait_container(False, timeout=30), "container left running")
+        self.assertTrue(self._wait_container(False, key="proxy"), "proxy left running")
         self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
 
     def test_z_destroy(self):
