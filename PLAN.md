@@ -85,6 +85,14 @@ Pushing to GitHub is done from the host.
 
 **Symlinks.** Podman resolves a mount's source on the host. If a hostile repo makes `.claude` a symlink to `~/.ssh`, mounting it would expose the keys. Before mounting, use `lstat` on every protected path and each parent below the project root, and refuse symlinks. Run preflight immediately before each start.
 
+**Check-then-mount race [tested 2026-12-15, Podman 5.8.9, crun 1.30].** Podman takes a mount source as a string, and crun resolves it later, so a swap between our `lstat` and the mount wins. Findings:
+- Positive control: after swapping a checked directory for a symlink, a by-name mount showed the symlink target.
+- `/proc/<host pid>/fd/N` is not reachable from inside Podman's rootless user namespace (EPERM, even for the same user).
+- Run inside `podman unshare`, `/proc/<pid>/fd/N` works as a source. Podman passes the string to crun unchanged, and the container sees the checked object. But `:Z` silently does not relabel through it.
+- Staged bind (proposal): inside `podman unshare`, open every protected path with `openat` + `O_NOFOLLOW` from a root fd, verify by `fstat`, `mount --bind /proc/self/fd/N` onto a private staging dir under `$XDG_RUNTIME_DIR/cvenv/<env id>/`, then call `podman run` from that same process with the staging paths. Tested: correct object mounted, and `:Z` relabels it.
+- crun's `src-nofollow` (Podman's `no-dereference`) covers only the last component, not parents, so it is not enough on its own.
+- Open: the `:Z` relabel walk below the mount is still path-based. Check whether it follows symlinks, and whether a concurrent swap during the walk can relabel a host file.
+
 **Missing paths.** If `.claude/`, `.mcp.json` or `.git/hooks` doesn't exist, there is nothing to mount over and the sandbox could create it. Take a snapshot before the run and compare after it. Report loudly any new or changed auto-executing file: `.claude/`, `.mcp.json`, Git hooks and config, `.envrc`, `.vscode/tasks.json`, `.vscode/settings.json`, `.husky/`. Do not delete anything automatically.
 
 **Refuse in v1:** a project where `.git` is a file (worktrees and submodules), a project containing submodules, and a project root equal to `/`, `$HOME`, a parent of `$HOME`, or a system directory.
@@ -185,6 +193,8 @@ python3 --version
 ```
 
 Expected: `true netavark crun v2`, `Enforcing`, one line from each of the two files, Python 3.11 or later. Report any difference before continuing.
+
+Result 2026-12-15: Podman 5.8.9; `true netavark crun v2`; `Enforcing`; subuid and subgid `user:524288:65536`; Python 3.14.10. All as expected.
 
 ### Step 1: File isolation
 

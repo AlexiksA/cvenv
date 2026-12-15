@@ -6,13 +6,15 @@ Read `PLAN.md` before designing or changing anything about mounts, networking, c
 
 ## Status
 
-- Nothing is built yet. Start at step 0 in `PLAN.md`.
+- Step 0 (preflight) passed on 2026-12-15: Podman 5.8.9, rootless, netavark, crun 1.30, cgroups v2, SELinux Enforcing, subuid/subgid present, Python 3.14.10. Next: step 1.
+- Language decided: Python (owner cares only about the finished tool; zero dependencies fits the threat model).
+- Git: `main` holds the baseline; work happens on `dev`.
 - The owner approved the overall approach: one small script, rootless Podman, only the project mounted, a domain allowlist, plugins recorded in a committed file. The details in `PLAN.md` are proposals. If one turns out wrong, say so and propose a change.
 - Update this section at the end of each step.
 
 ## Target
 
-- Host: Fedora Linux, SELinux enforcing, rootless Podman with crun, netavark and cgroups v2. Verify in step 0; not yet confirmed on this machine.
+- Host: Fedora Linux, SELinux enforcing, rootless Podman with crun, netavark and cgroups v2. Confirmed in step 0.
 - One Python file, `cvenv`, standard library only, Python 3.11+ (needs `tomllib`).
 - Tests use `unittest`. Rough size: 400 lines. Treat that as a guide, not a limit; never drop a security check to meet it.
 
