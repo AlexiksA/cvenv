@@ -10,7 +10,8 @@ Read `PLAN.md` before designing or changing anything about mounts, networking, c
 - Step 1 (file isolation) done on 2026-12-15 and approved.
 - Step 2 (network) done on 2026-12-16 and approved.
 - Step 3 (plugins) done on 2026-12-16.
-- Design change on 2026-12-16 (owner decision): cvenv isolates what plugins, skills and MCP servers can trigger, not the toolchain. Claude in the sandbox uses the host's own tools, read-only. No language is hard-coded. 47 unit tests and 36 isolation tests pass. See "Host tools" in `PLAN.md`. Next: step 4, plus the owner's decision on tools installed in `$HOME`.
+- Design change on 2026-12-16 (owner decision): cvenv isolates what plugins, skills and MCP servers can trigger, not the toolchain. Claude in the sandbox uses the host's own tools, read-only, plus approved `host_paths` under `$HOME`. No language is hard-coded. See "Host tools" in `PLAN.md`.
+- Step 4 (hardening) done on 2026-12-16, waiting for owner review: post-run report, README, limits in `--help`. From a clean clone, 55 unit tests and 38 isolation tests pass. All steps in `PLAN.md` are built.
 - Language decided: Python (owner cares only about the finished tool; zero dependencies fits the threat model).
 - Git: `main` holds the baseline; work happens on `dev`.
 - The owner approved the overall approach: one small script, rootless Podman, only the project mounted, a domain allowlist, plugins recorded in a committed file. The details in `PLAN.md` are proposals. If one turns out wrong, say so and propose a change.

@@ -257,6 +257,8 @@ Build `cvenv.toml`, approval, `add`, `sync` and `status`. Decide the Rust depend
 Build `cvenv test` as a user-facing command, the post-run check, and the README with the limits from section 2.
 **Done when** all tests pass from a clean clone on the owner's machine.
 
+**Step 4 result (2026-12-16).** The post-run report fingerprints auto-running files before and after each run (read through dir fds, never following symlinks) and reports new, changed or removed ones without deleting anything. Beyond the original list it also watches `.git/info`, `.gitattributes`, `.gitmodules`, `.devcontainer/`, the whole `.vscode/`, and the appearance of `.git`. `host_paths` (approved, read-only, credential scan, relabelled to `container_ro_file_t`) was added at the owner's request. README and `--help` list the limits. Done criterion met: from a clean clone of `dev`, 55 unit tests and 38 isolation tests pass. A test bug found on the way: `sh()` passed the runner's stdin to approval prompts, which could block until timeout; it now always sends an explicit answer.
+
 Later, only if wanted: a VM-backed runtime such as `crun-krun`, git worktrees, Codex support.
 
 ## 10. Isolation tests
