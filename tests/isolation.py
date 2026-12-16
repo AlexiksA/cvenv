@@ -24,7 +24,8 @@ HOME = os.path.realpath(os.path.expanduser("~"))
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t"]
 
 
-def sh(cwd, *args, input=None, timeout=180):
+def sh(cwd, *args, input="", timeout=180):
+    """Run cvenv. stdin is never inherited: an approval prompt gets this input or EOF."""
     return subprocess.run([CVENV_PATH, *args], cwd=cwd, capture_output=True, text=True,
                           input=input, timeout=timeout)
 
@@ -224,9 +225,9 @@ class Isolation(unittest.TestCase):
         os.chmod(f"{base}/bin/cvenv-dummy-tool", 0o755)
         open(f"{base}/unlisted/f", "w").close()
         orig = self.read_toml()
+        self.assertFails(self.inside("cvenv-dummy-tool"), "control: not visible before opt-in")
         self.write_toml(orig.replace("host_paths = []", f'host_paths = ["~/{name}/bin"]'))
         try:
-            self.assertFails(self.inside("cvenv-dummy-tool"), "control: not visible before opt-in")
             r = sh(self.proj, "shell", "--", "-c", "cvenv-dummy-tool", input="y\n")
             self.assertIn(f"NEW HOST PATH visible read-only in run mode: ~/{name}/bin", r.stdout)
             self.assertOk(r)
@@ -666,7 +667,8 @@ class Isolation(unittest.TestCase):
             for text, why in [("allow_all = true\n" + orig, "unknown keys"),
                               (orig + "extra_setup_domains = []\n", "allows only extra_run_domains"),
                               (orig.replace("version = 1", "# \x1b[2K\nversion = 1"), "ASCII"),
-                              (orig.replace("[]", '["*.example.com"]'), "invalid domain"),
+                              (orig.replace("extra_run_domains = []", 'extra_run_domains = ["*.example.com"]'),
+                               "invalid domain"),
                               (orig.replace('claude_code = "', 'claude_code = "9.9.9; '), "claude_code")]:
                 self.write_toml(text)
                 r = sh(self.proj, "shell", "--", "-c", "echo STARTED", input="y\ny\n")
