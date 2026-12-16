@@ -95,3 +95,7 @@ python3 -m unittest discover -s tests   # unit tests, no Podman
 ```
 
 The isolation tests use only dummy files with random markers.
+
+## License
+
+MIT. Copyright (c) 2026 Aranghel Alexandru. cvenv was created and designed by Aranghel Alexandru. See `LICENSE`.
