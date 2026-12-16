@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """cvenv: one isolated Claude Code environment per project, in a rootless Podman sandbox.
 
+Claude, and everything plugins, skills, hooks and MCP servers make it run, works inside
+the sandbox: the project, read-only host /usr /etc /opt, any approved host_paths, and
+only the allowed domains through a proxy. See README.md.
+
 What it does NOT guarantee:
   - The project itself can be changed or deleted.
-  - The Claude login inside the env is readable by anything running in the env.
-  - Data can still leave through an allowed domain (step 2).
+  - The Claude login inside the env is readable by anything running in run mode.
+  - Data can still leave through an allowed domain (another account on the same service,
+    or domain fronting through its CDN). A domain allowlist cannot tell accounts apart.
   - Project files you later run on the host (build scripts, Makefiles, build.rs,
-    package.json scripts) may have been changed. Review the diff first.
-  - The container shares the host kernel.
+    package.json scripts) may have been changed. Review the diff first. cvenv reports
+    changes to known auto-running files after each run, but cannot judge ordinary code.
+  - Host /usr, /etc, /opt and approved host_paths are readable inside (read-only),
+    except what SELinux denies containers.
+  - The container shares the host kernel. Use a VM for code that may carry a kernel exploit.
 """
 import contextlib
 import difflib
@@ -855,6 +863,98 @@ def stage(sdir, fds):
     return staged
 
 
+# ---------------------------------------------------------------- post-run report
+
+# Files that run code when the project is opened on the host (Claude Code, git, direnv,
+# VS Code, husky). The sandbox can create them where they did not exist, and can change
+# anything not mounted read-only, so they are compared before and after every run.
+WATCHED = [".claude", ".mcp.json", ".git/hooks", ".git/config", ".git/info", ".envrc",
+           ".vscode", ".husky", ".gitattributes", ".gitmodules", ".devcontainer"]
+
+
+def _fingerprint_tree(root_fd, rel, out):
+    """Add rel and everything below it to out without following any symlink."""
+    parts, fd = rel.split("/"), os.dup(root_fd)
+    try:
+        for i, part in enumerate(parts):
+            try:
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            here = "/".join(parts[:i + 1])
+            if stat.S_ISLNK(st.st_mode):
+                out[here] = "symlink -> " + os.readlink(part, dir_fd=fd)
+                return
+            if i < len(parts) - 1:
+                if not stat.S_ISDIR(st.st_mode):
+                    return
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+        last = parts[-1]
+        if stat.S_ISDIR(st.st_mode):
+            out[rel] = "dir"
+            dfd = os.open(last, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                for dp, dns, fns, wfd in os.fwalk(".", dir_fd=dfd, follow_symlinks=False):
+                    for n in dns + fns:
+                        p = os.path.normpath(os.path.join(rel, dp, n))
+                        st2 = os.stat(n, dir_fd=wfd, follow_symlinks=False)
+                        if stat.S_ISLNK(st2.st_mode):
+                            out[p] = "symlink -> " + os.readlink(n, dir_fd=wfd)
+                        elif stat.S_ISDIR(st2.st_mode):
+                            out[p] = "dir"
+                        else:
+                            out[p] = _file_hash(wfd, n, st2)
+            finally:
+                os.close(dfd)
+        else:
+            out[rel] = _file_hash(fd, last, st)
+    finally:
+        os.close(fd)
+
+
+def _file_hash(dir_fd, name, st):
+    if not stat.S_ISREG(st.st_mode):
+        return f"special {stat.S_IFMT(st.st_mode):o}"
+    mode = "x" if st.st_mode & 0o111 else "-"
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as f:
+        return mode + hashlib.sha256(f.read()).hexdigest()
+
+
+def snapshot(root):
+    out = {}
+    root_fd = open_root(root)
+    try:
+        for rel in WATCHED:
+            _fingerprint_tree(root_fd, rel, out)
+        try:
+            st = os.stat(".git", dir_fd=root_fd, follow_symlinks=False)
+            out.setdefault(".git", "dir" if stat.S_ISDIR(st.st_mode) else "not a dir")
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(root_fd)
+    return out
+
+
+def report_changes(before, after):
+    new = sorted(set(after) - set(before))
+    gone = sorted(set(before) - set(after))
+    changed = sorted(k for k in set(before) & set(after) if before[k] != after[k])
+    if not (new or gone or changed):
+        return False
+    w = sys.stderr.write
+    w("\ncvenv: WARNING: files that can run code on the host changed during this run:\n")
+    for label, items in (("new", new), ("changed", changed), ("removed", gone)):
+        for k in items:
+            w(f"  {label:8} {k}\n")
+    w("Nothing was deleted. Review these before you open the project on the host\n"
+      "(Claude Code, git, direnv, VS Code); `git status` and `git diff` show most of them.\n")
+    return True
+
+
 # ---------------------------------------------------------------- run args
 
 def base_args(eid, network_args, name=True):
@@ -1323,10 +1423,15 @@ def cmd_start(mode, root, cmd):
             return run_podman(setup_args(eid, ["bash", *cmd], tty, ip), check=False,
                               capture_output=False).returncode
     check_host_paths(cfg["host_paths"])
-    with env_session(eid, cfg, RUN_DOMAINS + cfg["extra_run_domains"]) as ip:
-        argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
-                "_inner", mode, root, ip, json.dumps(cfg["host_paths"]), "--", *cmd]
-        return subprocess.run(argv).returncode
+    before = snapshot(root)
+    try:
+        with env_session(eid, cfg, RUN_DOMAINS + cfg["extra_run_domains"]) as ip:
+            argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
+                    "_inner", mode, root, ip, json.dumps(cfg["host_paths"]), "--", *cmd]
+            return subprocess.run(argv).returncode
+    finally:
+        with contextlib.suppress(Exception):     # the terminal may be gone after a hang-up
+            report_changes(before, snapshot(root))
 
 
 def start_proxy(eid, domains):

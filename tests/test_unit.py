@@ -340,6 +340,67 @@ class TestHostPaths(unittest.TestCase):
         self.assertTrue(a[-1].startswith("PATH=/home/cvenv/.cargo/bin:/cvenv:"))
 
 
+class TestSnapshot(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.tmp.name)
+        os.makedirs(f"{self.root}/.git/hooks")
+        open(f"{self.root}/.git/config", "w").close()
+        self.outside = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.outside.cleanup()
+
+    def changes(self, mutate):
+        before = cv.snapshot(self.root)
+        mutate()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            changed = cv.report_changes(before, cv.snapshot(self.root))
+        return changed, err.getvalue()
+
+    def test_no_change(self):
+        self.assertEqual(self.changes(lambda: None), (False, ""))
+
+    def test_new_and_changed(self):
+        def m():
+            os.makedirs(f"{self.root}/.claude")
+            with open(f"{self.root}/.claude/settings.json", "w") as f:
+                f.write("{}")
+            with open(f"{self.root}/.envrc", "w") as f:
+                f.write("x")
+            with open(f"{self.root}/.git/config", "w") as f:
+                f.write("[core]")
+            with open(f"{self.root}/README", "w") as f:       # not watched
+                f.write("x")
+        changed, out = self.changes(m)
+        self.assertTrue(changed)
+        self.assertIn("new      .claude/settings.json", out)
+        self.assertIn("new      .envrc", out)
+        self.assertIn("changed  .git/config", out)
+        self.assertNotIn("README", out)
+
+    def test_exec_bit_and_symlink_not_followed(self):
+        with open(f"{self.outside.name}/target", "w") as f:
+            f.write("a")
+        os.symlink(self.outside.name, f"{self.root}/.vscode")
+        before = cv.snapshot(self.root)
+        self.assertEqual(before[".vscode"], f"symlink -> {self.outside.name}")
+        with open(f"{self.outside.name}/target", "w") as f:
+            f.write("b")                                  # outside the project: not read
+        self.assertEqual(cv.snapshot(self.root), before)
+        changed, out = self.changes(lambda: os.chmod(f"{self.root}/.git/config", 0o755))
+        self.assertIn("changed  .git/config", out)
+
+    def test_new_git_dir(self):
+        import shutil
+        shutil.rmtree(f"{self.root}/.git")
+        changed, out = self.changes(lambda: os.makedirs(f"{self.root}/.git/hooks"))
+        self.assertIn("new      .git\n", out)
+        self.assertIn("new      .git/hooks", out)
+
+
 class TestProjectToml(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
