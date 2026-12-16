@@ -71,6 +71,26 @@ class CvenvError(Exception):
     pass
 
 
+class Terminated(BaseException):
+    """SIGHUP or SIGTERM: unwind so every finally block cleans up."""
+
+
+def _raise_terminated(signum, _frame):
+    raise Terminated(signum)
+
+
+def catch_signals():
+    # Ctrl+C belongs to the container; hang-up (terminal closed) and SIGTERM end the run.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGHUP, _raise_terminated)
+    signal.signal(signal.SIGTERM, _raise_terminated)
+
+
+def shield_cleanup():
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 # ---------------------------------------------------------------- identity
 
 def env_id(root):
@@ -413,6 +433,7 @@ def inner(mode, root, proxy_ip, cmd):
     """Runs inside `podman unshare`: verify, label, stage and start the container."""
     check_root(root)
     proxy_ip = check_proxy_ip(proxy_ip)
+    catch_signals()
     eid = env_id(root)
     root_fd = open_root(root)
     fds = collect_protected(root_fd)
@@ -428,6 +449,9 @@ def inner(mode, root, proxy_ip, cmd):
         return run_podman(run_args(eid, staged, full, tty, proxy_ip), check=False,
                           capture_output=False).returncode
     finally:
+        shield_cleanup()
+        # If podman run was cut off (hang-up), the container would live on under conmon.
+        run_podman(["rm", "-f", "-t", "3", names(eid)["container"]], check=False)
         unstage(sdir)
 
 
@@ -491,17 +515,25 @@ def cmd_start(mode, root, cmd):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise CvenvError("this env is already running (one run per project at a time)")
-    if exists("container", n["container"]):
-        raise CvenvError(f"container {n['container']} already exists; is another run active?")
-    # Ctrl+C goes to the container; we must survive it to clean up.
-    signal.signal(signal.SIGINT, lambda *_: None)
+    catch_signals()
+    # We hold the lock, so no other cvenv owns this env: anything still running is an
+    # orphan of a run that was killed outright (SIGKILL). Remove it before starting.
+    for c in (n["container"], n["proxy"]):
+        if exists("container", c):
+            print(f"cvenv: removing leftover container {c} from an interrupted run",
+                  file=sys.stderr)
+            run_podman(["rm", "-f", "-t", "3", c])
     try:
         ip = start_proxy(eid, RUN_DOMAINS)
         argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
                 "_inner", mode, root, ip, "--", *cmd]
         return subprocess.run(argv).returncode
     finally:
+        shield_cleanup()
+        run_podman(["rm", "-f", "-t", "3", n["container"]], check=False)
         run_podman(["rm", "-f", "-t", "2", n["proxy"]], check=False)
+        subprocess.run(["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
+                        "_unstage", stage_dir(eid)], capture_output=True)
 
 
 def start_proxy(eid, domains):
@@ -633,3 +665,5 @@ if __name__ == "__main__":
     except CvenvError as e:
         print(f"cvenv: error: {e}", file=sys.stderr)
         sys.exit(1)
+    except Terminated as t:
+        sys.exit(128 + t.args[0])

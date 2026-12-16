@@ -472,6 +472,38 @@ class Isolation(unittest.TestCase):
         self.assertTrue(self._wait_container(False, key="proxy"), "proxy left running")
         self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
 
+    def _start_bg(self, script="sleep 60"):
+        p = subprocess.Popen([CVENV_PATH, "shell", "--", "-c", script], cwd=self.proj,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        self.assertTrue(self._wait_container(True), "run did not start")
+        self.assertTrue(self._staging_mounts(), "control: staging mounts exist during run")
+        return p
+
+    def test_l3_hangup_cleans_up(self):
+        """Closing the terminal (SIGHUP to the process group) must not leave the sandbox."""
+        p = self._start_bg()
+        os.killpg(p.pid, signal.SIGHUP)
+        p.wait(timeout=60)
+        self.assertTrue(self._wait_container(False, timeout=30), "sandbox outlived cvenv")
+        self.assertTrue(self._wait_container(False, key="proxy"), "proxy outlived cvenv")
+        self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
+
+    def test_l4_orphans_from_sigkill_are_removed(self):
+        p = self._start_bg()
+        os.killpg(p.pid, signal.SIGKILL)       # no cleanup can run
+        p.wait(timeout=30)
+        time.sleep(1)
+        self.assertTrue(self._wait_container(True, timeout=5),
+                        "control: SIGKILL leaves the container running under conmon")
+        r = self.inside("echo second-run")
+        self.assertOk(r)
+        self.assertIn("second-run", r.stdout)
+        self.assertIn("removing leftover container", r.stderr)
+        self.assertTrue(self._wait_container(False, timeout=30))
+        self.assertTrue(self._wait_container(False, key="proxy"))
+        self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
+
     def test_z_destroy(self):
         before = tree_digest(self.proj)
         r = sh(self.proj, "destroy", input="n\n")

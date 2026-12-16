@@ -223,6 +223,8 @@ Build the proxy, the two allowlists, and sign-in.
 - The sandbox has `--dns=none` plus `--add-host proxy:<ip>`. The base image ships its own `/etc/resolv.conf` (1.1.1.1), but with no route it can't be used, and `test_n5` captures traffic in the rootless netns to show that no query leaves.
 - The proxy's ordinary bridge network reached a host service through `host.containers.internal` in one observation, then didn't in later runs. The proxy must refuse such targets itself, and `test_n6` and `test_n7` attack that.
 - Upper case and a trailing dot (`API.anthropic.com.`) count as the same host, so they are allowed. That is correct, not a bypass.
+- **Bug found during sign-in:** closing the terminal sent SIGHUP, which killed `cvenv` before cleanup. The sandbox (still running `claude`) and the proxy survived under conmon, and staging mounts were left behind. Fixed: SIGHUP and SIGTERM now unwind through cleanup that removes the container, the proxy and the staging mounts, and further signals are ignored during cleanup. After a SIGKILL, the next start (which holds the lock) removes labelled leftovers and says so. `test_l3` fails on the old code and passes now. `test_l4` covers SIGKILL.
+- Done criterion met on 2026-12-16: `cvenv run -- -p "Reply with the single word: pong"` printed `pong`.
 
 ### Step 3: Plugins
 
