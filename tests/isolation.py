@@ -504,6 +504,139 @@ class Isolation(unittest.TestCase):
         self.assertTrue(self._wait_container(False, key="proxy"))
         self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
 
+    # ------------------------------------------------------------ step 3: setup mode, approval, plugins
+    PLUGIN = "rust-analyzer-lsp@claude-plugins-official"
+
+    def setup(self, script):
+        return sh(self.proj, "setup-shell", "--", "-c", script)
+
+    def read_toml(self):
+        with open(f"{self.proj}/cvenv.toml") as f:
+            return f.read()
+
+    def write_toml(self, text):
+        with open(f"{self.proj}/cvenv.toml", "w") as f:
+            f.write(text)
+
+    def test_s1_setup_mode_hides_project_and_login(self):
+        cred = "CVENV_DUMMY_CRED_" + secrets.token_hex(12)
+        uniq = "uniq_" + secrets.token_hex(6)
+        open(f"{self.proj}/{uniq}", "w").close()
+        try:
+            c = self.inside(f"echo {cred} > /config/.credentials.json && "
+                            f"cat /config/.credentials.json && ls /work/{uniq} && grep -rl {cred} /config")
+            self.assertOk(c, "control: run mode sees the login and the project")
+            self.assertIn(cred, c.stdout)
+            find = f"find / \\( -path /proc -o -path /sys \\) -prune -o -name {uniq} -print"
+            self.assertIn(uniq, self.inside(find).stdout, "control: find locates the project file")
+            r = self.setup(f"cat /config/.credentials.json; grep -rl {cred} /config; {find}; "
+                           "test -e /work && echo WORK_EXISTS; true")
+            self.assertOk(r)
+            self.assertNotIn(cred, r.stdout)
+            self.assertNotIn(uniq, r.stdout)
+            self.assertNotIn("WORK_EXISTS", r.stdout)
+            for s in ["echo x > /config/.credentials.json", "rm -f /config/.credentials.json",
+                      "mv /config/.credentials.json /config/c2"]:
+                self.assertFails(self.setup(s), s)
+            self.assertIn(cred, self.inside("cat /config/.credentials.json").stdout,
+                          "setup mode must not have changed the login")
+        finally:
+            os.unlink(f"{self.proj}/{uniq}")
+            self.inside("rm -f /config/.credentials.json")
+
+    def test_s2_setup_allowlist(self):
+        r = self.setup(self.CURL.replace("-fsS", "-sS") + "https://github.com/")
+        self.assertOk(r, "github.com must be reachable in setup mode")
+        r = self.setup(self.CURL + "https://example.com/")
+        self.assertFails(r)
+        self.assertIn("403", r.stdout + r.stderr)
+        self.assertProxyDenied("https://github.com/")       # and not in run mode
+
+    def test_s3_changed_allowlist_needs_approval(self):
+        orig = self.read_toml()
+        probe = self.CURL.replace("-fsS", "-sS") + "https://example.com/"
+        self.write_toml(orig.replace("extra_run_domains = []",
+                                     'extra_run_domains = ["example.com"]'))
+        try:
+            r = sh(self.proj, "shell", "--", "-c", probe, input="n\n")
+            self.assertFails(r)
+            self.assertIn("NEW DOMAIN reachable in run mode: example.com", r.stdout)
+            self.assertIn("not approved", r.stderr)
+            r = sh(self.proj, "shell", "--", "-c", probe, input="")
+            self.assertFails(r, "no answer must mean no")
+            r = sh(self.proj, "shell", "--", "-c", probe, input="y\n")
+            self.assertOk(r, "control: once approved, the new domain works")
+            self.assertRegex(r.stdout, r"[1-5][0-9][0-9]$")
+            r = sh(self.proj, "shell", "--", "-c", probe)
+            self.assertOk(r, "approved content is not asked again")
+        finally:
+            self.write_toml(orig)
+            r = sh(self.proj, "shell", "--", "-c", "true", input="y\n")
+            self.assertIn("domain removed: example.com", r.stdout)
+            self.assertOk(r)
+
+    def test_s4_hostile_toml_refused(self):
+        orig = self.read_toml()
+        try:
+            for text, why in [("allow_all = true\n" + orig, "unknown keys"),
+                              (orig + "extra_setup_domains = []\n", "allows only extra_run_domains"),
+                              (orig.replace("version = 1", "# \x1b[2K\nversion = 1"), "ASCII"),
+                              (orig.replace("[]", '["*.example.com"]'), "invalid domain"),
+                              (orig.replace('claude_code = "', 'claude_code = "9.9.9; '), "claude_code")]:
+                self.write_toml(text)
+                r = sh(self.proj, "shell", "--", "-c", "echo STARTED", input="y\ny\n")
+                self.assertFails(r, why)
+                self.assertIn(why, r.stderr)
+                self.assertNotIn("STARTED", r.stdout)
+        finally:
+            self.write_toml(orig)
+        self.assertOk(self.inside("true"), "the approved file works again")
+
+    def _plugin_lines(self):
+        r = sh(self.proj, "status")
+        return r, sorted(ln for ln in r.stdout.splitlines() if ln.startswith("plugin "))
+
+    def _ensure_plugin(self):
+        if self.PLUGIN not in self.read_toml().replace('"\nmarketplace = "', "@"):
+            r = sh(self.proj, "add", self.PLUGIN, timeout=600)
+            self.assertOk(r, "add")
+
+    def test_s5_recreate_gives_same_plugins(self):
+        self._ensure_plugin()
+        toml_before = self.read_toml()
+        self.assertIn("content_sha256", toml_before)
+        r, before = self._plugin_lines()
+        self.assertOk(r)
+        self.assertEqual(before, [f"plugin      {self.PLUGIN} 1.0.0: ok"])
+        self.assertOk(sh(self.proj, "destroy", input="y\n"))
+        self.assertOk(sh(self.proj, "create", input="y\n", timeout=900), "create")
+        r, missing = self._plugin_lines()
+        self.assertIn("missing", missing[0], "control: a fresh env has no plugins")
+        r = sh(self.proj, "sync", timeout=600)
+        self.assertOk(r, "sync")
+        r, after = self._plugin_lines()
+        self.assertOk(r)
+        self.assertEqual(after, before)
+        self.assertEqual(self.read_toml(), toml_before, "sync must not change cvenv.toml")
+
+    def test_s6_tampered_plugin_is_removed(self):
+        self._ensure_plugin()
+        self.assertOk(sh(self.proj, "sync", timeout=600))
+        r = self.inside("f=$(find /config/plugins/cache -type f -path '*rust-analyzer-lsp*' | sort | head -1)"
+                        " && echo '# tampered' >> \"$f\" && echo \"$f\"")
+        self.assertOk(r)
+        r, lines = self._plugin_lines()
+        self.assertFails(r)
+        self.assertIn("CONTENT DIFFERS", lines[0])
+        r = sh(self.proj, "sync", timeout=600)
+        self.assertFails(r)
+        self.assertIn(f"uninstalled: {self.PLUGIN}", r.stderr)
+        r, lines = self._plugin_lines()
+        self.assertIn("missing", lines[0], "the tampered copy must be gone")
+        self.assertOk(sh(self.proj, "sync", timeout=600), "a clean reinstall matches again")
+        r, lines = self._plugin_lines()
+        self.assertOk(r)
+
     def test_z_destroy(self):
         before = tree_digest(self.proj)
         r = sh(self.proj, "destroy", input="n\n")

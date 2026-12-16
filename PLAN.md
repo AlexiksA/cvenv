@@ -170,7 +170,7 @@ name = "rust-analyzer-lsp"
 marketplace = "claude-plugins-official"
 source = "anthropics/claude-plugins-official"
 ref = "<tag or branch>"
-resolved = "<commit>"
+content_sha256 = "<sha256 of the installed plugin directory>"   # replaces resolved, see step 3 result
 ```
 
 - `tomllib` only reads TOML. Write this fixed schema with a small serializer of our own, and round-trip test it.
@@ -230,6 +230,18 @@ Build the proxy, the two allowlists, and sign-in.
 
 Build `cvenv.toml`, approval, `add`, `sync` and `status`. Decide the Rust dependency question.
 **Done when** deleting the env and running `create` plus `sync` gives the same plugin list, and a changed allowlist is refused until approved.
+
+**Step 3 result (2026-12-16).** Findings and changes:
+- **Login hiding works [tested].** Only `.credentials.json` in the config volume holds tokens. Setup mode mounts an empty read-only file over it, and `claude plugin marketplace add` and `install` work without a login. `test_s1` shows that setup mode can't read, overwrite, remove or rename it, and can't see the project.
+- **Pinning [tested].** The reserved `claude-plugins-official` name refuses a commit SHA ("official Anthropic marketplaces ... follow a branch or tag"). Its clone is shallow, and every `install` refreshes it to the tip of the ref. So the marketplace commit cannot be pinned.
+- **Schema change:** `resolved` (a marketplace commit) is replaced by `content_sha256`, a SHA-256 over the installed plugin directory (names, contents, exec bits, symlinks, excluding `.git`), computed in the container after install. It pins exactly the code that runs, for every source kind. `sync` reinstalls, and any plugin whose content differs from `cvenv.toml` is uninstalled with an error (`test_s6` tampers with an installed file). For third-party marketplaces, `ref` can also be a full SHA.
+- So `cvenv.toml` is a lockfile for plugin **content**: a sync either reproduces the approved content or refuses. It is not a lockfile for the marketplace commit, and npm dependencies a plugin installs outside its directory are not covered.
+- `claude.ai` plugin sync and plugin auto-update are both off, because `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_UPDATES=1` are set [docs]. There's no test, because it needs an account with synced plugins.
+- Plugins from a marketplace `command` source need `-y` without a TTY. `cvenv` never passes it, so they are refused.
+- Approval stores the approved file in the state dir and shows a diff plus a security summary (new domains, plugins, version). `cvenv.toml` must be printable ASCII, so no terminal escapes or bidi tricks get through in the diff. `add` writes through the directory fd and approves its own change.
+- The image is labelled with its Claude Code version. If `cvenv.toml` asks for another version, run and setup refuse until `create` rebuilds.
+- Done criterion met: `test_s5` destroys the env, runs `create` plus `sync`, and gets the same plugin list and hashes. `test_s3` shows a changed allowlist is refused until approved, and works once approved.
+- **Rust dependencies: still open, waiting for the owner's decision.**
 
 ### Step 4: Hardening
 
