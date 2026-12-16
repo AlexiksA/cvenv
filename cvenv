@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""cvenv: one isolated Claude Code environment per project, in a rootless Podman sandbox.
 # Copyright (c) 2026 Aranghel Alexandru. MIT License, see LICENSE.
+"""cvenv: one isolated Claude Code environment per project, in a rootless Podman sandbox.
 
 Claude, and everything plugins, skills, hooks and MCP servers make it run, works inside
 the sandbox: the project, read-only host /usr /etc /opt, any approved host_paths, and
