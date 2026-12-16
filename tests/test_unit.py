@@ -308,6 +308,38 @@ class TestConfig(unittest.TestCase):
         self.assertIn("NEW PLUGIN", "\n".join(cv.security_summary(None, old)))
 
 
+class TestHostPaths(unittest.TestCase):
+    def test_valid(self):
+        for p in ["~/.cargo/bin", "~/.rustup", "~/.local/bin", "~/tools/go/bin", "~/.nvm/versions"]:
+            self.assertEqual(cv.validate_host_path(p), p)
+
+    def test_rejected(self):
+        for p in ["~", "~/", "/usr/bin", "~/../etc", "~/a/../b", "~/./a", "~/.ssh", "~/.ssh/x",
+                  "~/.config/gh", "~/.local", "~/.local/share/x", "~/.aws", "~/.netrc", "~/ a",
+                  "$HOME/.cargo", "~/.cargo/bin\n", "~/.cache/pip", "~//x", None]:
+            with self.subTest(p=p), self.assertRaises(cv.CvenvError):
+                cv.validate_host_path(p)
+
+    def test_in_config(self):
+        cfg = cv.parse_config(GOOD.replace('claude_code = "2.1.348"',
+                                           'claude_code = "2.1.348"\nhost_paths = ["~/.cargo/bin"]'))
+        self.assertEqual(cfg["host_paths"], ["~/.cargo/bin"])
+        self.assertEqual(cv.parse_config(cv.to_toml(cfg)), cfg)
+        bad = GOOD.replace('claude_code = "2.1.348"',
+                           'claude_code = "2.1.348"\nhost_paths = ["~/t", "~/t/bin"]')
+        with self.assertRaisesRegex(cv.CvenvError, "inside"):
+            cv.parse_config(bad)
+        self.assertIn("NEW HOST PATH visible read-only in run mode: ~/.cargo/bin",
+                      cv.security_summary(cv.parse_config(GOOD), cfg))
+
+    def test_args(self):
+        a = cv.host_path_args(["~/.cargo/bin", "~/.rustup"])
+        home = os.path.realpath(os.path.expanduser("~"))
+        self.assertIn(f"{home}/.cargo/bin:/home/cvenv/.cargo/bin:ro", a)
+        self.assertIn(f"{home}/.rustup:/home/cvenv/.rustup:ro", a)
+        self.assertTrue(a[-1].startswith("PATH=/home/cvenv/.cargo/bin:/cvenv:"))
+
+
 class TestProjectToml(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

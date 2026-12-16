@@ -86,6 +86,14 @@ class Isolation(unittest.TestCase):
         subprocess.run(["podman", "unshare", "rm", "-rf", cls.base])
 
     # -- helpers
+    def read_toml(self):
+        with open(f"{self.proj}/cvenv.toml") as f:
+            return f.read()
+
+    def write_toml(self, text):
+        with open(f"{self.proj}/cvenv.toml", "w") as f:
+            f.write(text)
+
     def root(self):
         """Sandbox root and host tools, as cvenv uses them; goes last before the command."""
         return [f"--security-opt=label=level:{self.level}", *cv.host_root_args(self.eid),
@@ -205,6 +213,36 @@ class Isolation(unittest.TestCase):
             self.assertTrue(opts.get(d, "").startswith("ro"), f"{d}: {opts.get(d)}")
             self.assertFails(self.inside(f"touch {d}/cvenv-x"), d)
         self.assertOk(self.inside("touch /tmp/x"), "control: writes work where allowed")
+
+    def test_h4_host_paths_opt_in(self):
+        name = f".cvenv-test-tools-{secrets.token_hex(4)}"
+        base = os.path.join(HOME, name)
+        os.makedirs(f"{base}/bin")
+        os.makedirs(f"{base}/unlisted")
+        with open(f"{base}/bin/cvenv-dummy-tool", "w") as f:
+            f.write(f"#!/bin/sh\necho {self.marker}\n")
+        os.chmod(f"{base}/bin/cvenv-dummy-tool", 0o755)
+        open(f"{base}/unlisted/f", "w").close()
+        orig = self.read_toml()
+        self.write_toml(orig.replace("host_paths = []", f'host_paths = ["~/{name}/bin"]'))
+        try:
+            self.assertFails(self.inside("cvenv-dummy-tool"), "control: not visible before opt-in")
+            r = sh(self.proj, "shell", "--", "-c", "cvenv-dummy-tool", input="y\n")
+            self.assertIn(f"NEW HOST PATH visible read-only in run mode: ~/{name}/bin", r.stdout)
+            self.assertOk(r)
+            self.assertIn(self.marker, r.stdout, "listed tool runs from PATH")
+            self.assertFails(self.inside(f"touch $HOME/{name}/bin/x"), "must be read-only")
+            self.assertFails(self.inside(f"test -e $HOME/{name}/unlisted"), "sibling stays hidden")
+            with open(f"{base}/bin/credentials.toml", "w") as f:
+                f.write("token = 'dummy'\n")
+            r = self.inside("echo STARTED")
+            self.assertFails(r)
+            self.assertIn("credentials.toml; refusing", r.stderr)
+            self.assertNotIn("STARTED", r.stdout)
+        finally:
+            self.write_toml(orig)
+            sh(self.proj, "shell", "--", "-c", "true", input="y\n")
+            shutil.rmtree(base)
 
     # ------------------------------------------------------------ escape through the project
     def test_e1_git_hooks(self):
@@ -549,14 +587,6 @@ class Isolation(unittest.TestCase):
 
     def setup(self, script):
         return sh(self.proj, "setup-shell", "--", "-c", script)
-
-    def read_toml(self):
-        with open(f"{self.proj}/cvenv.toml") as f:
-            return f.read()
-
-    def write_toml(self, text):
-        with open(f"{self.proj}/cvenv.toml", "w") as f:
-            f.write(text)
 
     def test_s1_setup_mode_hides_project_and_login(self):
         cred = "CVENV_DUMMY_CRED_" + secrets.token_hex(12)

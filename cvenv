@@ -61,6 +61,18 @@ PRIVATE_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.
                 "ff00::/8", "::ffff:0:0/96"]
 OFFICIAL_MARKETPLACES = {"claude-plugins-official": "anthropics/claude-plugins-official"}
 PLUGIN_KEYS = ("name", "marketplace", "source", "ref", "content_sha256")
+# host_paths may never be, contain or sit inside these (relative to $HOME).
+HOST_PATH_DENY = [".ssh", ".gnupg", ".config", ".claude", ".local/share", ".local/state",
+                  ".mozilla", ".pki", ".aws", ".azure", ".gcloud", ".kube", ".docker",
+                  ".password-store", ".cache", ".terraform.d", ".netrc", ".git-credentials",
+                  ".gitconfig", ".npmrc", ".pypirc", ".vault-token", ".bash_history",
+                  ".zsh_history", ".python_history", ".lesshst", ".viminfo"]
+# A host path holding a file with one of these names is refused.
+CREDENTIAL_NAMES = {"credentials", "credentials.toml", ".credentials.json", ".netrc", ".npmrc",
+                    ".pypirc", ".git-credentials", ".vault-token", "id_rsa", "id_ecdsa",
+                    "id_ed25519", "id_dsa", "hosts.yml", "auth.json", "token", ".token"}
+HOST_PATH_MAX_ENTRIES = 300000
+HOST_PATH_LABEL = "system_u:object_r:container_ro_file_t:s0"
 TOML_MAX = 65536
 LABEL_KEY = "cvenv.env"
 WORKDIR = "/work"
@@ -216,6 +228,46 @@ def host_root_args(eid):
         args += ["-v", f"{pki_dir(eid)}:/etc/pki:ro"]
     return args + ["-v", f"{claude_dir(eid)}:/cvenv:ro", "-e", f"PATH={SANDBOX_PATH}",
                    "--mount", "type=tmpfs,destination=/tmp,tmpfs-mode=1777"]
+
+
+def check_host_paths(paths):
+    """At each start: every host path must exist as a real directory (no symlink anywhere
+    below $HOME) and hold no credential files. Then label it container_ro_file_t."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    for p in paths:
+        rel = validate_host_path(p)[2:]
+        full = os.path.join(home, rel)
+        if os.path.realpath(full) != full:
+            raise CvenvError(f"host path {p} is or passes through a symlink")
+        if not os.path.isdir(full):
+            raise CvenvError(f"host path {p} is not an existing directory")
+        n = 0
+        for dp, dns, fns in os.walk(full):       # does not follow symlinks
+            n += len(dns) + len(fns)
+            if n > HOST_PATH_MAX_ENTRIES:
+                raise CvenvError(f"host path {p} is too large to check")
+            bad = CREDENTIAL_NAMES & set(fns + dns)
+            if bad:
+                where = os.path.join("~", os.path.relpath(dp, home), sorted(bad)[0])
+                raise CvenvError(f"host path {p} contains {where}; refusing to expose it")
+        fd = open_root(full)
+        try:
+            relabel_tree(fd, HOST_PATH_LABEL)
+        finally:
+            os.close(fd)
+
+
+def host_path_args(paths):
+    home = os.path.realpath(os.path.expanduser("~"))
+    args, bins = [], []
+    for p in paths:
+        rel = validate_host_path(p)[2:]
+        args += ["-v", f"{os.path.join(home, rel)}:{HOME_IN}/{rel}:ro"]
+        if os.path.basename(rel) == "bin":
+            bins.append(f"{HOME_IN}/{rel}")
+    if bins:
+        args += ["-e", "PATH=" + ":".join(bins + [SANDBOX_PATH])]
+    return args
 
 
 def rootfs_tail(eid):
@@ -469,6 +521,23 @@ def validate_plugin(p):
     return {k: p[k] for k in PLUGIN_KEYS}
 
 
+_HOST_PATH_RE = re.compile(r"~/[A-Za-z0-9._+-][A-Za-z0-9._+/-]{0,199}\Z")
+
+
+def validate_host_path(p):
+    """A directory under $HOME, written as ~/rel, that is not near any secrets location."""
+    if not isinstance(p, str) or not _HOST_PATH_RE.fullmatch(p):
+        raise CvenvError(f"cvenv.toml: invalid host path {p!r}: use ~/some/dir")
+    rel = p[2:].rstrip("/")
+    if os.path.normpath(rel) != rel or rel.startswith("..") or "/../" in f"/{rel}/" or \
+            "/./" in f"/{rel}/":
+        raise CvenvError(f"cvenv.toml: host path {p!r} must be normalised")
+    for d in HOST_PATH_DENY:
+        if rel == d or rel.startswith(d + "/") or d.startswith(rel + "/"):
+            raise CvenvError(f"cvenv.toml: host path {p!r} overlaps the secrets location ~/{d}")
+    return "~/" + rel
+
+
 def parse_config(text):
     """Strict reader for the fixed schema. Unknown keys are errors, so a typo can never
     silently disable a limit. Only printable ASCII: no terminal escapes or bidi tricks."""
@@ -479,10 +548,17 @@ def parse_config(text):
         d = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise CvenvError(f"cvenv.toml: {e}")
-    _check(not set(d) - {"version", "claude_code", "network", "plugin"},
-           f"unknown keys {sorted(set(d) - {'version', 'claude_code', 'network', 'plugin'})}")
+    top = {"version", "claude_code", "host_paths", "network", "plugin"}
+    _check(not set(d) - top, f"unknown keys {sorted(set(d) - top)}")
     _check(type(d.get("version")) is int and d["version"] == 1, "version must be 1")
     validate_version(d.get("claude_code"))
+    hp = d.get("host_paths", [])
+    _check(isinstance(hp, list) and len(hp) <= 32, "host_paths must be a list (at most 32)")
+    hp = [validate_host_path(x) for x in hp]
+    _check(len(set(hp)) == len(hp), "duplicate entry in host_paths")
+    for a in hp:
+        for b in hp:
+            _check(a == b or not b.startswith(a + "/"), f"host path {b} is inside {a}")
     net = d.get("network", {})
     _check(isinstance(net, dict) and not set(net) - {"extra_run_domains"},
            "[network] allows only extra_run_domains")
@@ -500,14 +576,15 @@ def parse_config(text):
         pin = (p["source"], p["ref"])
         _check(pins.setdefault(p["marketplace"], pin) == pin,
                f"plugins from marketplace {p['marketplace']} disagree on source or ref")
-    return {"version": 1, "claude_code": d["claude_code"], "extra_run_domains": doms,
-            "plugins": plugins}
+    return {"version": 1, "claude_code": d["claude_code"], "host_paths": hp,
+            "extra_run_domains": doms, "plugins": plugins}
 
 
 def to_toml(cfg):
     q = json.dumps          # ASCII JSON strings are valid TOML basic strings
     out = ["# cvenv environment. Changes must be approved with cvenv before they apply.",
-           f"version = {cfg['version']}", f"claude_code = {q(cfg['claude_code'])}", "",
+           f"version = {cfg['version']}", f"claude_code = {q(cfg['claude_code'])}",
+           "host_paths = [" + ", ".join(map(q, cfg["host_paths"])) + "]", "",
            "[network]", "extra_run_domains = [" + ", ".join(map(q, cfg["extra_run_domains"])) + "]"]
     for p in cfg["plugins"]:
         out += ["", "[[plugin]]"] + [f"{k} = {q(p[k])}" for k in PLUGIN_KEYS]
@@ -518,8 +595,8 @@ def to_toml(cfg):
 
 
 def default_config():
-    return {"version": 1, "claude_code": CLAUDE_CODE_VERSION, "extra_run_domains": [],
-            "plugins": []}
+    return {"version": 1, "claude_code": CLAUDE_CODE_VERSION, "host_paths": [],
+            "extra_run_domains": [], "plugins": []}
 
 
 def read_project_toml(root):
@@ -596,6 +673,11 @@ def security_summary(old_cfg, cfg):
     lines = []
     if old_cfg is None or old_cfg["claude_code"] != cfg["claude_code"]:
         lines.append(f"claude_code version: {cfg['claude_code']}")
+    old_h = set(old_cfg["host_paths"]) if old_cfg else set()
+    for h in sorted(set(cfg["host_paths"]) - old_h):
+        lines.append(f"NEW HOST PATH visible read-only in run mode: {h}")
+    for h in sorted(old_h - set(cfg["host_paths"])):
+        lines.append(f"host path removed: {h}")
     old_d = set(old_cfg["extra_run_domains"]) if old_cfg else set()
     for d in sorted(set(cfg["extra_run_domains"]) - old_d):
         lines.append(f"NEW DOMAIN reachable in run mode: {d}")
@@ -803,8 +885,9 @@ def proxy_net(eid, proxy_ip):
     return [f"--network={names(eid)['network']}", "--dns=none", "--add-host", f"proxy:{proxy_ip}"]
 
 
-def run_args(eid, staged, cmd, tty, proxy_ip):
-    args = base_args(eid, proxy_net(eid, proxy_ip)) + ["-v", f"{staged['root']}:{WORKDIR}"]
+def run_args(eid, staged, cmd, tty, proxy_ip, host_paths=()):
+    args = base_args(eid, proxy_net(eid, proxy_ip)) + host_path_args(host_paths)
+    args += ["-v", f"{staged['root']}:{WORKDIR}"]
     for name, _, dest, _, _ in PROTECTED:
         if name in staged:
             mode = "" if name in READ_WRITE else ":ro"
@@ -845,7 +928,7 @@ def check_proxy_ip(ip):
     return str(a)
 
 
-def inner(mode, root, proxy_ip, cmd):
+def inner(mode, root, proxy_ip, host_paths, cmd):
     """Runs inside `podman unshare`: verify, label, stage and start the container."""
     check_root(root)
     proxy_ip = check_proxy_ip(proxy_ip)
@@ -862,7 +945,7 @@ def inner(mode, root, proxy_ip, cmd):
             os.close(fd)
         tty = sys.stdin.isatty() and sys.stdout.isatty()
         full = (["claude", *cmd] if mode == "run" else ["bash", *cmd])
-        return run_podman(run_args(eid, staged, full, tty, proxy_ip), check=False,
+        return run_podman(run_args(eid, staged, full, tty, proxy_ip, host_paths), check=False,
                           capture_output=False).returncode
     finally:
         shield_cleanup()
@@ -1239,9 +1322,10 @@ def cmd_start(mode, root, cmd):
             tty = sys.stdin.isatty() and sys.stdout.isatty()
             return run_podman(setup_args(eid, ["bash", *cmd], tty, ip), check=False,
                               capture_output=False).returncode
+    check_host_paths(cfg["host_paths"])
     with env_session(eid, cfg, RUN_DOMAINS + cfg["extra_run_domains"]) as ip:
         argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
-                "_inner", mode, root, ip, "--", *cmd]
+                "_inner", mode, root, ip, json.dumps(cfg["host_paths"]), "--", *cmd]
         return subprocess.run(argv).returncode
 
 
@@ -1356,7 +1440,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     extra = rest[rest.index("--") + 1:] if "--" in rest else []
     if cmd == "_inner":
-        return inner(rest[0], rest[1], rest[2], extra)
+        return inner(rest[0], rest[1], rest[2], json.loads(rest[3]), extra)
     if cmd == "_unstage":
         unstage(rest[0])
         return 0
