@@ -1,9 +1,12 @@
 """Unit tests: no Podman needed."""
+import contextlib
+import io
 import os
 import re
 import tempfile
 import tomllib
 import unittest
+import unittest.mock
 
 from _load import load_cvenv
 
@@ -215,7 +218,191 @@ class TestRunArgs(unittest.TestCase):
         self.assertEqual(cv.check_proxy_ip("10.89.0.2"), "10.89.0.2")
 
     def test_default_toml_parses(self):
-        self.assertEqual(tomllib.loads(cv.DEFAULT_TOML)["version"], 1)
+        self.assertEqual(cv.parse_config(cv.to_toml(cv.default_config())), cv.default_config())
+
+
+H = "ab" * 32
+GOOD = f"""version = 1
+claude_code = "2.1.348"
+
+[network]
+extra_run_domains = ["index.crates.io"]
+
+[[plugin]]
+name = "rust-analyzer-lsp"
+marketplace = "claude-plugins-official"
+source = "anthropics/claude-plugins-official"
+ref = "main"
+content_sha256 = "{H}"
+"""
+
+
+class TestConfig(unittest.TestCase):
+    def bad(self, text, pattern):
+        with self.assertRaisesRegex(cv.CvenvError, pattern):
+            cv.parse_config(text)
+
+    def test_good(self):
+        c = cv.parse_config(GOOD)
+        self.assertEqual(c["extra_run_domains"], ["index.crates.io"])
+        self.assertEqual(c["plugins"][0]["content_sha256"], H)
+
+    def test_round_trip(self):
+        c = cv.parse_config(GOOD)
+        c["plugins"].append(dict(c["plugins"][0], name="x-y.z_1"))
+        c["plugins"].append({"name": "p", "marketplace": "third", "source": "Org/Repo.git-x",
+                             "ref": "v1.2/rc", "content_sha256": "0" * 64})
+        c["extra_run_domains"].append("static.crates.io")
+        self.assertEqual(cv.parse_config(cv.to_toml(c)), c)
+
+    def test_unknown_keys(self):
+        self.bad("allow_all = true\n" + GOOD, "unknown keys")
+        self.bad(GOOD.replace("[network]", "[network]\nextra_setup_domains = []"),
+                 "only extra_run_domains")
+        self.bad(GOOD.replace('ref = "main"', 'ref = "main"\npostinstall = "x"'), "exactly the keys")
+        self.bad(GOOD.replace("version = 1", "version = 1\n[network2]"), "unknown keys")
+
+    def test_version_and_claude_code(self):
+        self.bad(GOOD.replace("version = 1", "version = 2"), "version must be 1")
+        self.bad(GOOD.replace("version = 1", "version = true"), "version must be 1")
+        self.bad(GOOD.replace("version = 1\n", ""), "version must be 1")
+        for v in ["latest", "2.1", "2.1.348; rm -rf /", "2.1.348 ", ""]:
+            self.bad(GOOD.replace('"2.1.348"', f'"{v}"'), "claude_code")
+
+    def test_domains(self):
+        for d in ["*.crates.io", "1.2.3.4", "crates.io:443", "https://crates.io", "CRATES.io"]:
+            self.bad(GOOD.replace('"index.crates.io"', f'"{d}"'), "invalid domain")
+        self.bad(GOOD.replace('["index.crates.io"]', '["a.io", "a.io"]'), "duplicate domain")
+        self.bad(GOOD.replace('["index.crates.io"]', '"a.io"'), "must be a list")
+
+    def test_plugin_fields(self):
+        self.bad(GOOD.replace('content_sha256 = "' + H + '"\n', ""), "exactly the keys")
+        self.bad(GOOD.replace(H, H[:-1]), "64 hex")
+        self.bad(GOOD.replace('ref = "main"', 'ref = "../main"'), "invalid ref")
+        self.bad(GOOD.replace('ref = "main"', 'ref = "-c core.x=y"'), "invalid ref")
+        self.bad(GOOD.replace('name = "rust-analyzer-lsp"', 'name = "A b"'), "invalid plugin name")
+        self.bad(GOOD.replace("anthropics/claude-plugins-official", "https://x/y"), "")
+
+    def test_reserved_marketplace(self):
+        self.bad(GOOD.replace('source = "anthropics/claude-plugins-official"',
+                              'source = "evil/claude-plugins-official"'), "reserved")
+        self.bad(GOOD.replace('ref = "main"', 'ref = "' + "a" * 40 + '"'), "cannot be pinned")
+
+    def test_marketplace_consistency(self):
+        two = GOOD + GOOD[GOOD.index("[[plugin]]"):].replace("rust-analyzer-lsp", "other")
+        cv.parse_config(two)
+        self.bad(two.replace('ref = "main"', 'ref = "v1"', 1), "disagree")
+        self.bad(GOOD + GOOD[GOOD.index("[[plugin]]"):], "duplicate plugin")
+
+    def test_only_printable_ascii(self):
+        for c in ["\x1b[2K", "\r", "\u202e", "\u00e9", "\x00"]:
+            self.bad(GOOD.replace("version = 1", f"# {c}\nversion = 1"), "printable ASCII")
+
+    def test_security_summary(self):
+        old = cv.parse_config(GOOD)
+        new = cv.parse_config(GOOD.replace('["index.crates.io"]', '["index.crates.io", "evil.com"]')
+                              .replace(H, "cd" * 32))
+        lines = "\n".join(cv.security_summary(old, new))
+        self.assertIn("NEW DOMAIN reachable in run mode: evil.com", lines)
+        self.assertIn("PLUGIN CHANGED rust-analyzer-lsp@claude-plugins-official", lines)
+        self.assertIn("NEW PLUGIN", "\n".join(cv.security_summary(None, old)))
+
+
+class TestProjectToml(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_read_refuses_symlink(self):
+        os.symlink("/etc/passwd", f"{self.root}/cvenv.toml")
+        with self.assertRaisesRegex(cv.CvenvError, "symlink"):
+            cv.read_project_toml(self.root)
+
+    def test_read_missing(self):
+        self.assertIsNone(cv.read_project_toml(self.root))
+
+    def test_write_replaces_symlink_not_target(self):
+        target = f"{self.root}/target"
+        with open(target, "w") as f:
+            f.write("keep")
+        os.symlink(target, f"{self.root}/cvenv.toml")
+        cv.write_project_toml(self.root, "version = 1\n")
+        with open(target) as f:
+            self.assertEqual(f.read(), "keep")
+        self.assertFalse(os.path.islink(f"{self.root}/cvenv.toml"))
+        self.assertEqual(os.listdir(self.root).count("cvenv.toml"), 1)
+        self.assertEqual(len(os.listdir(self.root)), 2, "temp file left behind")
+
+
+class TestApproval(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.tmp.name})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_ensure(self, text, answer):
+        with unittest.mock.patch("builtins.input", return_value=answer) as inp, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                cv.ensure_approved("e-1", text, cv.parse_config(text))
+                ok = True
+            except cv.CvenvError:
+                ok = False
+        return ok, inp.called, out.getvalue()
+
+    def test_flow(self):
+        self.assertEqual(self.run_ensure(GOOD, "n")[:2], (False, True))
+        self.assertIsNone(cv.approved_text("e-1"))
+        self.assertEqual(self.run_ensure(GOOD, "y")[:2], (True, True))
+        self.assertEqual(self.run_ensure(GOOD, "n")[:2], (True, False), "unchanged: no prompt")
+        changed = GOOD.replace('["index.crates.io"]', '["index.crates.io", "evil.com"]')
+        ok, asked, out = self.run_ensure(changed, "")
+        self.assertEqual((ok, asked), (False, True))
+        self.assertIn("NEW DOMAIN reachable in run mode: evil.com", out)
+        self.assertIn('+extra_run_domains = ["index.crates.io", "evil.com"]', out)
+
+
+class TestPlugins(unittest.TestCase):
+    P = {"name": "a", "marketplace": "m", "source": "o/r", "ref": "main", "content_sha256": H}
+
+    def state(self, mkts=None, plugins=()):
+        return {"marketplaces": mkts or {},
+                "plugins": {p: {"version": "1", "hash": H} for p in plugins}}
+
+    def test_fresh_env(self):
+        acts = cv.plan_actions(self.state(), [self.P])
+        self.assertEqual(acts, [["claude", "plugin", "marketplace", "add", "o/r#main"],
+                                ["claude", "plugin", "install", "a@m"]])
+
+    def test_in_sync(self):
+        m = {"m": {"kind": "github", "repo": "o/r", "ref": "main", "branch": "main"}}
+        self.assertEqual(cv.plan_actions(self.state(m, ["a@m", "x@builtin"]), [self.P]), [])
+
+    def test_removes_extra_and_repins(self):
+        m = {"m": {"kind": "github", "repo": "o/r", "ref": "dev", "branch": "dev"},
+             "z": {"kind": "github", "repo": "z/z", "ref": "", "branch": "main"}}
+        acts = cv.plan_actions(self.state(m, ["a@m", "b@z"]), [self.P])
+        self.assertIn(["claude", "plugin", "marketplace", "remove", "m"], acts)
+        self.assertIn(["claude", "plugin", "marketplace", "remove", "z"], acts)
+        self.assertIn(["claude", "plugin", "marketplace", "add", "o/r#main"], acts)
+        self.assertIn(["claude", "plugin", "install", "a@m"], acts)
+        self.assertNotIn(["claude", "plugin", "uninstall", "b@z"], acts, "removed with marketplace")
+
+    def test_parse_probe(self):
+        good = 'N{"marketplaces": {"m": {"kind": "github", "repo": "o/r", "ref": "", ' \
+               '"branch": "main"}}, "plugins": {"a@m": {"version": "1", "hash": "' + H + '"}}}'
+        self.assertIn("a@m", cv.parse_probe("noise\n" + good, "N")["plugins"])
+        for bad in ["", "noise", good + "\n" + good, good.replace("a@m", "a b@m"),
+                    good.replace('"plugins"', '"plugin"'), "N[]"]:
+            with self.subTest(bad=bad[:30]), self.assertRaises(cv.CvenvError):
+                cv.parse_probe(bad, "N")
 
 
 if __name__ == "__main__":

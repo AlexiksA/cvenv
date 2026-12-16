@@ -9,28 +9,39 @@ What it does NOT guarantee:
     package.json scripts) may have been changed. Review the diff first.
   - The container shares the host kernel.
 """
+import contextlib
+import difflib
 import fcntl
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import signal
 import stat
 import subprocess
 import sys
 import time
+import tomllib
 
 BASE_IMAGE = ("docker.io/amd64/debian@sha256:"
               "cbf8265354113149316f407bb7ab34b5be0881eb7f15db9aa2b4885ee898291f")
-CLAUDE_CODE_VERSION = "2.1.348"
-CONTAINERFILE = f"""FROM {BASE_IMAGE}
+CLAUDE_CODE_VERSION = "2.1.348"          # written into new cvenv.toml files
+
+
+def containerfile(version):
+    return f"""FROM {BASE_IMAGE}
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep procps \\
       nodejs npm rustc cargo rust-analyzer clangd \\
  && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @anthropic-ai/claude-code@{CLAUDE_CODE_VERSION} && npm cache clean --force
+RUN npm install -g @anthropic-ai/claude-code@{validate_version(version)} && npm cache clean --force
+LABEL cvenv.claude_code="{version}"
 """
+
+
 PROXY_CONTAINERFILE = f"""FROM {BASE_IMAGE}
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends squid \\
@@ -44,7 +55,9 @@ PRIVATE_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.
                 "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
                 "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10",
                 "ff00::/8", "::ffff:0:0/96"]
-DEFAULT_TOML = "version = 1\n\n[network]\nextra_run_domains = []\n"
+OFFICIAL_MARKETPLACES = {"claude-plugins-official": "anthropics/claude-plugins-official"}
+PLUGIN_KEYS = ("name", "marketplace", "source", "ref", "content_sha256")
+TOML_MAX = 65536
 LABEL_KEY = "cvenv.env"
 WORKDIR = "/work"
 HOME_IN = "/home/cvenv"
@@ -275,6 +288,239 @@ http_access deny all
 """
 
 
+# ---------------------------------------------------------------- cvenv.toml
+
+_VERSION_RE = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,6}\Z")
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
+_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def validate_version(v):
+    if not isinstance(v, str) or not _VERSION_RE.fullmatch(v):
+        raise CvenvError(f"invalid claude_code version {v!r}: use X.Y.Z")
+    return v
+
+
+def _check(cond, msg):
+    if not cond:
+        raise CvenvError(f"cvenv.toml: {msg}")
+
+
+def validate_plugin(p):
+    _check(isinstance(p, dict), "each [[plugin]] must be a table")
+    _check(set(p) == set(PLUGIN_KEYS),
+           f"[[plugin]] needs exactly the keys {', '.join(PLUGIN_KEYS)}; got {sorted(p)}")
+    for k in PLUGIN_KEYS:
+        _check(isinstance(p[k], str), f"plugin {k} must be a string")
+    _check(_NAME_RE.fullmatch(p["name"]), f"invalid plugin name {p['name']!r}")
+    _check(_NAME_RE.fullmatch(p["marketplace"]), f"invalid marketplace {p['marketplace']!r}")
+    _check(_REPO_RE.fullmatch(p["source"]) and ".." not in p["source"],
+           f"invalid source {p['source']!r}: use owner/repo on GitHub")
+    _check(_REF_RE.fullmatch(p["ref"]) and ".." not in p["ref"] and
+           not p["ref"].endswith(("/", ".lock")), f"invalid ref {p['ref']!r}")
+    _check(_HASH_RE.fullmatch(p["content_sha256"]), "content_sha256 must be 64 hex digits")
+    official = OFFICIAL_MARKETPLACES.get(p["marketplace"])
+    if official:
+        _check(p["source"] == official, f"{p['marketplace']} is reserved for {official}")
+        _check(not _SHA_RE.fullmatch(p["ref"]),
+               f"{p['marketplace']} follows a branch or tag; it cannot be pinned to a commit "
+               "(content_sha256 pins the plugin itself)")
+    return {k: p[k] for k in PLUGIN_KEYS}
+
+
+def parse_config(text):
+    """Strict reader for the fixed schema. Unknown keys are errors, so a typo can never
+    silently disable a limit. Only printable ASCII: no terminal escapes or bidi tricks."""
+    _check(len(text) <= TOML_MAX, "file too large")
+    bad = sorted({c for c in text if not (c in "\n\t" or " " <= c <= "~")})
+    _check(not bad, f"only printable ASCII is allowed; found {[hex(ord(c)) for c in bad][:5]}")
+    try:
+        d = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise CvenvError(f"cvenv.toml: {e}")
+    _check(not set(d) - {"version", "claude_code", "network", "plugin"},
+           f"unknown keys {sorted(set(d) - {'version', 'claude_code', 'network', 'plugin'})}")
+    _check(type(d.get("version")) is int and d["version"] == 1, "version must be 1")
+    validate_version(d.get("claude_code"))
+    net = d.get("network", {})
+    _check(isinstance(net, dict) and not set(net) - {"extra_run_domains"},
+           "[network] allows only extra_run_domains")
+    doms = net.get("extra_run_domains", [])
+    _check(isinstance(doms, list), "extra_run_domains must be a list")
+    doms = [validate_domain(x) for x in doms]
+    _check(len(set(doms)) == len(doms), "duplicate domain in extra_run_domains")
+    plugins = d.get("plugin", [])
+    _check(isinstance(plugins, list), "plugin must be an array of tables ([[plugin]])")
+    plugins = [validate_plugin(p) for p in plugins]
+    ids = [(p["name"], p["marketplace"]) for p in plugins]
+    _check(len(set(ids)) == len(ids), "duplicate plugin")
+    pins = {}
+    for p in plugins:
+        pin = (p["source"], p["ref"])
+        _check(pins.setdefault(p["marketplace"], pin) == pin,
+               f"plugins from marketplace {p['marketplace']} disagree on source or ref")
+    return {"version": 1, "claude_code": d["claude_code"], "extra_run_domains": doms,
+            "plugins": plugins}
+
+
+def to_toml(cfg):
+    q = json.dumps          # ASCII JSON strings are valid TOML basic strings
+    out = ["# cvenv environment. Changes must be approved with cvenv before they apply.",
+           f"version = {cfg['version']}", f"claude_code = {q(cfg['claude_code'])}", "",
+           "[network]", "extra_run_domains = [" + ", ".join(map(q, cfg["extra_run_domains"])) + "]"]
+    for p in cfg["plugins"]:
+        out += ["", "[[plugin]]"] + [f"{k} = {q(p[k])}" for k in PLUGIN_KEYS]
+    text = "\n".join(out) + "\n"
+    if parse_config(text) != cfg:
+        raise CvenvError("internal error: cvenv.toml did not round-trip")
+    return text
+
+
+def default_config():
+    return {"version": 1, "claude_code": CLAUDE_CODE_VERSION, "extra_run_domains": [],
+            "plugins": []}
+
+
+def read_project_toml(root):
+    """Read cvenv.toml without following symlinks. Returns None if it does not exist."""
+    root_fd = open_root(root)
+    try:
+        pfd = open_nofollow(root_fd, "cvenv.toml")
+        if pfd is None:
+            return None
+        try:
+            st = os.fstat(pfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise CvenvError("cvenv.toml must be a regular file")
+            fd = os.open(f"/proc/self/fd/{pfd}", os.O_RDONLY | os.O_CLOEXEC)   # same object
+        finally:
+            os.close(pfd)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(TOML_MAX + 1)
+    finally:
+        os.close(root_fd)
+    if len(data) > TOML_MAX:
+        raise CvenvError("cvenv.toml: file too large")
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError:
+        raise CvenvError("cvenv.toml: only printable ASCII is allowed")
+
+
+def write_project_toml(root, text):
+    """Atomic replace through the project dir fd; a symlinked cvenv.toml is replaced, not followed."""
+    root_fd = open_root(root)
+    tmp = f".cvenv.toml.{secrets.token_hex(6)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644, dir_fd=root_fd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(tmp, "cvenv.toml", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=root_fd)
+            raise
+    finally:
+        os.close(root_fd)
+
+
+# ---------------------------------------------------------------- approval
+
+def approved_path(eid):
+    return os.path.join(state_dir(eid), "approved.toml")
+
+
+def approve(eid, text):
+    os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
+    tmp = approved_path(eid) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, approved_path(eid))
+
+
+def approved_text(eid):
+    try:
+        with open(approved_path(eid), encoding="ascii") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def security_summary(old_cfg, cfg):
+    lines = []
+    if old_cfg is None or old_cfg["claude_code"] != cfg["claude_code"]:
+        lines.append(f"claude_code version: {cfg['claude_code']}")
+    old_d = set(old_cfg["extra_run_domains"]) if old_cfg else set()
+    for d in sorted(set(cfg["extra_run_domains"]) - old_d):
+        lines.append(f"NEW DOMAIN reachable in run mode: {d}")
+    for d in sorted(old_d - set(cfg["extra_run_domains"])):
+        lines.append(f"domain removed: {d}")
+    key = lambda p: f"{p['name']}@{p['marketplace']}"   # noqa: E731
+    old_p = {key(p): p for p in (old_cfg["plugins"] if old_cfg else [])}
+    new_p = {key(p): p for p in cfg["plugins"]}
+    for k in sorted(set(new_p) - set(old_p)):
+        p = new_p[k]
+        lines.append(f"NEW PLUGIN {k} from github.com/{p['source']} ref {p['ref']}, "
+                     f"content {p['content_sha256'][:16]}")
+    for k in sorted(set(old_p) - set(new_p)):
+        lines.append(f"plugin removed: {k}")
+    for k in sorted(set(old_p) & set(new_p)):
+        if old_p[k] != new_p[k]:
+            p = new_p[k]
+            lines.append(f"PLUGIN CHANGED {k}: github.com/{p['source']} ref {p['ref']}, "
+                         f"content {p['content_sha256'][:16]}")
+    return lines
+
+
+def ensure_approved(eid, text, cfg):
+    """Like `direnv allow`: cvenv.toml comes from the repo, so it is untrusted until the
+    user approves this exact content."""
+    old = approved_text(eid)
+    if old == text:
+        return
+    try:
+        old_cfg = parse_config(old) if old is not None else None
+    except CvenvError:
+        old_cfg = None
+    if old is None:
+        print("cvenv.toml has not been approved for this env. Content:")
+        for line in text.splitlines():
+            print(f"  | {line}")
+    else:
+        print("cvenv.toml changed since you approved it:")
+        for line in difflib.unified_diff(old.splitlines(), text.splitlines(), "approved",
+                                         "cvenv.toml", lineterm="", n=1):
+            print(f"  {line}")
+    print("Security-relevant:")
+    for line in security_summary(old_cfg, cfg) or ["(no change to version, domains or plugins)"]:
+        print(f"  * {line}")
+    try:
+        ans = input("Approve this cvenv.toml? [y/N] ")
+    except EOFError:
+        ans = ""
+    if ans.strip().lower() not in ("y", "yes"):
+        raise CvenvError("cvenv.toml not approved; nothing was done")
+    approve(eid, text)
+
+
+def load_config(root, eid, need_approval=True):
+    text = read_project_toml(root)
+    if text is None:
+        raise CvenvError("cvenv.toml is missing: run 'cvenv create'")
+    cfg = parse_config(text)
+    if need_approval:
+        ensure_approved(eid, text, cfg)
+    return text, cfg
+
+
 # ---------------------------------------------------------------- podman helpers
 
 def run_podman(args, check=True, **kw):
@@ -391,27 +637,36 @@ def stage(sdir, fds):
 
 # ---------------------------------------------------------------- run args
 
-def run_args(eid, staged, cmd, tty, proxy_ip):
+def base_args(eid, network_args, name=True):
+    """Everything both modes share: identity, privileges, filesystem, env."""
     n = names(eid)
     proxy = f"http://proxy:{PROXY_PORT}"
-    args = ["run", "--rm", "--name", n["container"], "--label", f"{LABEL_KEY}={eid}",
-            "--init", "--userns=keep-id", "--cap-drop=all",
-            "--security-opt=no-new-privileges",
-            f"--security-opt=label=level:{mcs_level(eid)}",
-            "--read-only", "--tmpfs", "/tmp",
-            "--mount", f"type=tmpfs,destination={HOME_IN},tmpfs-mode=0700,U=true",
-            "--pids-limit=2048", "--memory=8g",
-            f"--network={n['network']}", "--dns=none", "--add-host", f"proxy:{proxy_ip}",
-            "-v", f"{n['volume']}:{CONFIG_IN}:Z,U",
-            "-e", f"HTTPS_PROXY={proxy}", "-e", f"HTTP_PROXY={proxy}",
-            "-e", f"https_proxy={proxy}", "-e", f"http_proxy={proxy}",
-            "-e", "DISABLE_UPDATES=1", "-e", "DISABLE_TELEMETRY=1",
-            "-e", "DISABLE_ERROR_REPORTING=1",
-            "-e", f"HOME={HOME_IN}", "-e", f"CLAUDE_CONFIG_DIR={CONFIG_IN}",
-            "-e", "DISABLE_AUTOUPDATER=1",
-            "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-            "-e", "ENABLE_CLAUDEAI_MCP_SERVERS=false",
-            "-v", f"{staged['root']}:{WORKDIR}"]
+    args = ["run", "--rm"] + (["--name", n["container"]] if name else [])
+    return args + [
+        "--label", f"{LABEL_KEY}={eid}",
+        "--init", "--userns=keep-id", "--cap-drop=all",
+        "--security-opt=no-new-privileges",
+        f"--security-opt=label=level:{mcs_level(eid)}",
+        "--read-only", "--tmpfs", "/tmp",
+        "--mount", f"type=tmpfs,destination={HOME_IN},tmpfs-mode=0700,U=true",
+        "--pids-limit=2048", "--memory=8g", *network_args,
+        "-v", f"{n['volume']}:{CONFIG_IN}:Z,U",
+        "-e", f"HTTPS_PROXY={proxy}", "-e", f"HTTP_PROXY={proxy}",
+        "-e", f"https_proxy={proxy}", "-e", f"http_proxy={proxy}",
+        "-e", "DISABLE_UPDATES=1", "-e", "DISABLE_TELEMETRY=1",
+        "-e", "DISABLE_ERROR_REPORTING=1",
+        "-e", f"HOME={HOME_IN}", "-e", f"CLAUDE_CONFIG_DIR={CONFIG_IN}",
+        "-e", "DISABLE_AUTOUPDATER=1",
+        "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        "-e", "ENABLE_CLAUDEAI_MCP_SERVERS=false"]
+
+
+def proxy_net(eid, proxy_ip):
+    return [f"--network={names(eid)['network']}", "--dns=none", "--add-host", f"proxy:{proxy_ip}"]
+
+
+def run_args(eid, staged, cmd, tty, proxy_ip):
+    args = base_args(eid, proxy_net(eid, proxy_ip)) + ["-v", f"{staged['root']}:{WORKDIR}"]
     for name, _, dest, _, _ in PROTECTED:
         if name in staged:
             mode = "" if name in READ_WRITE else ":ro"
@@ -419,7 +674,30 @@ def run_args(eid, staged, cmd, tty, proxy_ip):
     args += ["-w", WORKDIR]
     if tty:
         args += ["-it"]
-    return args + [n["image"], *cmd]
+    return args + [names(eid)["image"], *cmd]
+
+
+def empty_credentials(eid):
+    p = os.path.join(state_dir(eid), "empty-credentials")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if os.fstat(fd).st_size != 0:
+            raise CvenvError(f"{p} is not empty")
+    finally:
+        os.close(fd)
+    return p
+
+
+def hide_login(eid):
+    return ["-v", f"{empty_credentials(eid)}:{CONFIG_IN}/.credentials.json:ro,Z"]
+
+
+def setup_args(eid, cmd, tty, proxy_ip):
+    """Setup mode: no project mount, login hidden, setup allowlist."""
+    args = base_args(eid, proxy_net(eid, proxy_ip)) + hide_login(eid) + ["-w", HOME_IN]
+    if tty:
+        args += ["-it"]
+    return args + [names(eid)["image"], *cmd]
 
 
 def check_proxy_ip(ip):
@@ -455,6 +733,259 @@ def inner(mode, root, proxy_ip, cmd):
         unstage(sdir)
 
 
+# ---------------------------------------------------------------- plugins
+
+# Runs in the container (our code, not the plugin's). Reports marketplaces and, for each
+# user-scope plugin, a SHA-256 over its installed directory: names, file contents,
+# executable bits and symlink targets. That is the code that will run, whatever its source.
+PROBE_JS = r"""
+const fs = require('fs'), path = require('path'), crypto = require('crypto'),
+      cp = require('child_process');
+const P = '/config/plugins';
+const rd = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return null; } };
+function treeHash(root) {
+  const h = crypto.createHash('sha256');
+  const rec = rel => {
+    for (const n of fs.readdirSync(path.join(root, rel)).sort()) {
+      if (rel === '' && n === '.git') continue;
+      const r = rel ? rel + '/' + n : n, abs = path.join(root, r), st = fs.lstatSync(abs);
+      if (st.isSymbolicLink()) h.update('l\0' + r + '\0' + fs.readlinkSync(abs) + '\0');
+      else if (st.isDirectory()) { h.update('d\0' + r + '\0'); rec(r); }
+      else if (st.isFile()) h.update('f\0' + r + '\0' + ((st.mode & 0o111) ? 'x' : '-') + '\0' +
+        crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') + '\0');
+      else h.update('o\0' + r + '\0');
+    }
+  };
+  rec('');
+  return h.digest('hex');
+}
+const out = { marketplaces: {}, plugins: {} };
+for (const [k, v] of Object.entries(rd(P + '/known_marketplaces.json') || {})) {
+  let branch = '';
+  try { branch = cp.execFileSync('git', ['-C', v.installLocation, 'symbolic-ref', '--short',
+        '-q', 'HEAD']).toString().trim(); } catch (e) {}
+  const s = v.source || {};
+  out.marketplaces[k] = { kind: String(s.source || ''), repo: String(s.repo || ''),
+                          ref: String(s.ref || ''), branch };
+}
+for (const [id, arr] of Object.entries((rd(P + '/installed_plugins.json') || {}).plugins || {})) {
+  const e = (arr || []).find(x => x.scope === 'user');
+  if (!e) continue;
+  let hash = 'error';
+  try { hash = treeHash(e.installPath); } catch (err) {}
+  out.plugins[id] = { version: String(e.version || ''), hash };
+}
+console.log(process.argv[1] + JSON.stringify(out));
+"""
+
+
+def parse_probe(stdout, nonce):
+    lines = [ln for ln in stdout.splitlines() if ln.startswith(nonce)]
+    if len(lines) != 1:
+        raise CvenvError("could not read plugin state from the env")
+    try:
+        d = json.loads(lines[0][len(nonce):])
+        mkts, plugins = d["marketplaces"], d["plugins"]
+        out = {"marketplaces": {}, "plugins": {}}
+        for k, v in mkts.items():
+            if not _NAME_RE.fullmatch(k):
+                raise ValueError(f"marketplace name {k!r}")
+            out["marketplaces"][k] = {f: str(v[f]) for f in ("kind", "repo", "ref", "branch")}
+        for pid, v in plugins.items():
+            name, _, mkt = pid.partition("@")
+            if not (_NAME_RE.fullmatch(name) and _NAME_RE.fullmatch(mkt)):
+                raise ValueError(f"plugin id {pid!r}")
+            out["plugins"][pid] = {"version": str(v["version"])[:64], "hash": str(v["hash"])}
+        return out
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise CvenvError(f"unexpected plugin state from the env: {e}")
+
+
+def probe_cmd(nonce):
+    return ["node", "-e", PROBE_JS, nonce]
+
+
+def setup_container(eid, ip, script):
+    """Run a bash script in setup mode and return its CompletedProcess."""
+    return run_podman(setup_args(eid, ["bash", "-c", script], False, ip), check=False)
+
+
+def plugin_state(eid, ip):
+    nonce = f"@@cvenv-{secrets.token_hex(8)}@@"
+    r = setup_container(eid, ip, " ".join(map(shlex.quote, probe_cmd(nonce))))
+    if r.returncode != 0:
+        raise CvenvError(f"reading plugin state failed: {r.stderr.strip()[-500:]}")
+    return parse_probe(r.stdout, nonce)
+
+
+def plan_actions(state, plugins):
+    """Commands that turn the env's plugin state into the wanted one."""
+    want_mkt = {p["marketplace"]: (p["source"], p["ref"]) for p in plugins}
+    want_ids = {f"{p['name']}@{p['marketplace']}" for p in plugins}
+    acts, gone = [], set()
+    for m, v in sorted(state["marketplaces"].items()):
+        cur = (v["repo"], v["ref"]) if v["kind"] == "github" else None
+        if m not in want_mkt or cur != want_mkt[m]:
+            acts.append(["claude", "plugin", "marketplace", "remove", m])
+            gone.add(m)
+    for m, (src, ref) in sorted(want_mkt.items()):
+        if m not in state["marketplaces"] or m in gone:
+            acts.append(["claude", "plugin", "marketplace", "add", f"{src}#{ref}"])
+    for pid in sorted(state["plugins"]):
+        if pid.endswith("@builtin"):
+            continue
+        if pid not in want_ids and pid.partition("@")[2] not in gone:
+            acts.append(["claude", "plugin", "uninstall", pid])
+    for pid in sorted(want_ids):
+        if pid not in state["plugins"] or pid.partition("@")[2] in gone:
+            acts.append(["claude", "plugin", "install", pid])
+    return acts
+
+
+def reconcile(eid, ip, plugins):
+    """Make the env's marketplaces and plugins match `plugins`; return the new state."""
+    state = plugin_state(eid, ip)
+    acts = plan_actions(state, plugins)
+    if acts:
+        for a in acts:
+            print("  " + " ".join(a[1:]))
+        nonce = f"@@cvenv-{secrets.token_hex(8)}@@"
+        script = "set -e\n" + "".join(" ".join(map(shlex.quote, a)) + " --json\n" for a in acts)
+        script += " ".join(map(shlex.quote, probe_cmd(nonce))) + "\n"
+        r = setup_container(eid, ip, script)
+        if r.returncode != 0:
+            tail = (r.stdout + r.stderr).strip()[-1500:]
+            raise CvenvError(f"plugin commands failed:\n{tail}")
+        state = parse_probe(r.stdout, nonce)
+    for p in plugins:
+        pid = f"{p['name']}@{p['marketplace']}"
+        if pid not in state["plugins"]:
+            raise CvenvError(f"{pid} is not installed after sync")
+        if state["marketplaces"].get(p["marketplace"], {}).get("repo") != p["source"]:
+            raise CvenvError(f"marketplace {p['marketplace']} does not come from {p['source']}")
+    return state
+
+
+def remove_unapproved(eid, ip, cfg, state):
+    """Fail closed: a plugin whose installed content differs from the approved hash is removed."""
+    bad = [p for p in cfg["plugins"]
+           if state["plugins"][f"{p['name']}@{p['marketplace']}"]["hash"] != p["content_sha256"]]
+    if not bad:
+        return
+    ids = [f"{p['name']}@{p['marketplace']}" for p in bad]
+    setup_container(eid, ip, "".join(f"claude plugin uninstall {shlex.quote(i)} --json\n"
+                                     for i in ids))
+    raise CvenvError("installed content differs from cvenv.toml, so these were uninstalled: "
+                     + ", ".join(ids) + ".\nIf the upstream change is expected, review it and "
+                     "run 'cvenv add <plugin>@<marketplace> --update'.")
+
+
+def cmd_sync(root):
+    preflight()
+    eid = env_id(root)
+    _, cfg = load_config(root, eid)
+    with env_session(eid, cfg, SETUP_DOMAINS) as ip:
+        state = reconcile(eid, ip, cfg["plugins"])
+        remove_unapproved(eid, ip, cfg, state)
+    print(f"in sync: {len(cfg['plugins'])} plugin(s)")
+    return 0
+
+
+def cmd_add(root, args):
+    if not args or args[0].startswith("-"):
+        raise CvenvError("usage: cvenv add <plugin>@<marketplace> [--source owner/repo] "
+                         "[--ref branch-or-tag] [--update]")
+    spec, opts = args[0], args[1:]
+    name, _, mkt = spec.partition("@")
+    source = ref = None
+    update = False
+    while opts:
+        o = opts.pop(0)
+        if o == "--update":
+            update = True
+        elif o in ("--source", "--ref") and opts:
+            v = opts.pop(0)
+            source, ref = (v, ref) if o == "--source" else (source, v)
+        else:
+            raise CvenvError(f"unknown option {o!r}")
+    preflight()
+    eid = env_id(root)
+    _, cfg = load_config(root, eid)
+    others = [p for p in cfg["plugins"] if (p["name"], p["marketplace"]) != (name, mkt)]
+    if len(others) == len(cfg["plugins"]) and update:
+        raise CvenvError(f"{spec} is not in cvenv.toml; drop --update")
+    if len(others) != len(cfg["plugins"]) and not update:
+        raise CvenvError(f"{spec} is already in cvenv.toml; use --update to re-pin it")
+    same = [p for p in others if p["marketplace"] == mkt]
+    if same:
+        if (source or same[0]["source"]) != same[0]["source"] or \
+                (ref or same[0]["ref"]) != same[0]["ref"]:
+            raise CvenvError(f"marketplace {mkt} is already pinned to {same[0]['source']}"
+                             f"#{same[0]['ref']}")
+        source, ref = same[0]["source"], same[0]["ref"]
+    source = source or OFFICIAL_MARKETPLACES.get(mkt)
+    if not source:
+        raise CvenvError(f"unknown marketplace {mkt}: pass --source owner/repo")
+    entry = validate_plugin({"name": name, "marketplace": mkt, "source": source,
+                             "ref": ref or "main", "content_sha256": "0" * 64})
+    with env_session(eid, cfg, SETUP_DOMAINS) as ip:
+        state = reconcile(eid, ip, others + [entry])
+        remove_unapproved(eid, ip, dict(cfg, plugins=others), state)
+        got = state["plugins"][f"{name}@{mkt}"]
+        if not _HASH_RE.fullmatch(got["hash"]):
+            raise CvenvError(f"could not hash the installed {spec}")
+        entry["content_sha256"] = got["hash"]
+        new = dict(cfg, plugins=others + [entry])
+        text = to_toml(new)
+        write_project_toml(root, text)
+        approve(eid, text)          # the user asked for exactly this change
+    print(f"added {spec} version {got['version']} from github.com/{source}#{entry['ref']}")
+    print(f"  content_sha256 = {got['hash']}")
+    print("Read what it can do before running it: hooks and MCP servers run in run mode.")
+    return 0
+
+
+def cmd_status(root):
+    eid = env_id(root)
+    n = names(eid)
+    print(f"env         {eid}")
+    text = read_project_toml(root)
+    cfg = parse_config(text) if text is not None else None
+    if cfg is None:
+        print("cvenv.toml  missing")
+        return 1
+    print(f"cvenv.toml  {'approved' if approved_text(eid) == text else 'NOT APPROVED'}")
+    print(f"claude_code {cfg['claude_code']} (image: {image_version(eid) or 'not built'})")
+    print("run mode    " + ", ".join(RUN_DOMAINS + cfg["extra_run_domains"]))
+    print("setup mode  " + ", ".join(SETUP_DOMAINS))
+    if not exists("volume", n["volume"]):
+        print("plugins     env not created")
+        return 1
+    nonce = f"@@cvenv-{secrets.token_hex(8)}@@"
+    r = run_podman(base_args(eid, ["--network=none"], name=False) + hide_login(eid) +
+                   [n["image"], *probe_cmd(nonce)], check=False)
+    if r.returncode != 0:
+        raise CvenvError(f"reading plugin state failed: {r.stderr.strip()[-500:]}")
+    state = parse_probe(r.stdout, nonce)
+    drift = 0
+    want = {f"{p['name']}@{p['marketplace']}": p for p in cfg["plugins"]}
+    for pid in sorted(set(want) | {k for k in state["plugins"] if not k.endswith("@builtin")}):
+        have, p = state["plugins"].get(pid), want.get(pid)
+        if p and not have:
+            mark = "missing (run cvenv sync)"
+        elif have and not p:
+            mark = "installed but not in cvenv.toml"
+        elif have["hash"] != p["content_sha256"]:
+            mark = "CONTENT DIFFERS from cvenv.toml"
+        else:
+            mark = "ok"
+        drift += mark != "ok"
+        print(f"plugin      {pid} {have['version'] if have else ''}: {mark}")
+    if not want and not drift:
+        print("plugins     none")
+    return 1 if drift else 0
+
+
 # ---------------------------------------------------------------- commands
 
 def project_root():
@@ -467,23 +998,26 @@ def cmd_create(root):
     preflight()
     eid = env_id(root)
     n = names(eid)
-    root_fd = open_root(root)
-    try:
+    os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
+    os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
+    text = read_project_toml(root)
+    if text is None:
+        text = to_toml(default_config())
+        root_fd = open_root(root)
         try:
             fd = os.open("cvenv.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                          | os.O_CLOEXEC, 0o644, dir_fd=root_fd)
             with os.fdopen(fd, "w") as f:
-                f.write(DEFAULT_TOML)
-            print("wrote cvenv.toml")
-        except FileExistsError:
-            pass
-    finally:
-        os.close(root_fd)
-    os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
-    os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
+                f.write(text)
+        finally:
+            os.close(root_fd)
+        approve(eid, text)          # we just wrote it
+        print("wrote cvenv.toml")
+    _, cfg = load_config(root, eid)
     ctx = os.path.join(state_dir(eid), "build")      # empty context we own
     os.makedirs(ctx, mode=0o700, exist_ok=True)
-    for img, cf in ((n["image"], CONTAINERFILE), (n["proxy_image"], PROXY_CONTAINERFILE)):
+    for img, cf in ((n["image"], containerfile(cfg["claude_code"])),
+                    (n["proxy_image"], PROXY_CONTAINERFILE)):
         print(f"building image {img} ...")
         r = run_podman(["build", "--label", f"{LABEL_KEY}={eid}", "-t", img, "-f", "-", ctx],
                        check=False, input=cf, capture_output=False)
@@ -500,20 +1034,30 @@ def cmd_create(root):
     return 0
 
 
-def cmd_start(mode, root, cmd):
-    preflight()
-    eid = env_id(root)
+def image_version(eid):
+    r = run_podman(["image", "inspect", "--format", '{{index .Labels "cvenv.claude_code"}}',
+                    names(eid)["image"]], check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+@contextlib.contextmanager
+def env_session(eid, cfg, domains):
+    """One active session per env: lock, orphan cleanup, proxy, and cleanup on any exit."""
     n = names(eid)
     for kind, key in (("image", "image"), ("image", "proxy_image"), ("volume", "volume"),
                       ("network", "network"), ("network", "ext_network")):
         if not exists(kind, n[key]):
             raise CvenvError(f"{kind} {n[key]} is missing: run 'cvenv create'")
+    if image_version(eid) != cfg["claude_code"]:
+        raise CvenvError(f"image has Claude Code {image_version(eid)}, cvenv.toml wants "
+                         f"{cfg['claude_code']}: run 'cvenv create' to rebuild")
     os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
     os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
     lock = open(os.path.join(state_dir(eid), "lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         raise CvenvError("this env is already running (one run per project at a time)")
     catch_signals()
     # We hold the lock, so no other cvenv owns this env: anything still running is an
@@ -524,16 +1068,29 @@ def cmd_start(mode, root, cmd):
                   file=sys.stderr)
             run_podman(["rm", "-f", "-t", "3", c])
     try:
-        ip = start_proxy(eid, RUN_DOMAINS)
-        argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
-                "_inner", mode, root, ip, "--", *cmd]
-        return subprocess.run(argv).returncode
+        yield start_proxy(eid, domains)
     finally:
         shield_cleanup()
         run_podman(["rm", "-f", "-t", "3", n["container"]], check=False)
         run_podman(["rm", "-f", "-t", "2", n["proxy"]], check=False)
         subprocess.run(["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
                         "_unstage", stage_dir(eid)], capture_output=True)
+        lock.close()
+
+
+def cmd_start(mode, root, cmd):
+    preflight()
+    eid = env_id(root)
+    _, cfg = load_config(root, eid)
+    if mode == "setup-shell":
+        with env_session(eid, cfg, SETUP_DOMAINS) as ip:
+            tty = sys.stdin.isatty() and sys.stdout.isatty()
+            return run_podman(setup_args(eid, ["bash", *cmd], tty, ip), check=False,
+                              capture_output=False).returncode
+    with env_session(eid, cfg, RUN_DOMAINS + cfg["extra_run_domains"]) as ip:
+        argv = ["podman", "unshare", sys.executable, "-I", os.path.abspath(__file__),
+                "_inner", mode, root, ip, "--", *cmd]
+        return subprocess.run(argv).returncode
 
 
 def start_proxy(eid, domains):
@@ -610,7 +1167,7 @@ def cmd_destroy(root):
         os.rmdir(os.path.dirname(sdir))
     sd = state_dir(eid)
     if os.path.isdir(sd):
-        for name in ("lock", "squid.conf"):
+        for name in ("lock", "squid.conf", "approved.toml", "empty-credentials"):
             if os.path.lexists(os.path.join(sd, name)):
                 os.unlink(os.path.join(sd, name))
         if os.path.isdir(os.path.join(sd, "build")):
@@ -630,6 +1187,11 @@ USAGE = """usage: cvenv <command> [-- args]
   create        preflight, write default cvenv.toml, build image, create volume and network
   run [-- a]    start Claude Code in the project (run mode)
   shell [-- a]  open bash in the project instead (args go to bash)
+  setup-shell   open bash in setup mode: no project, login hidden, setup allowlist
+  add <p>@<m> [--source owner/repo] [--ref r] [--update]
+                install a plugin in setup mode and record it in cvenv.toml
+  sync          make the env's plugins match cvenv.toml (setup mode)
+  status        env id, versions, allowed domains, plugins and drift
   destroy       remove this env's containers, network, volume, image and state
   test          run the isolation tests
 """ + (__doc__ or "").split("\n", 2)[2]
@@ -648,7 +1210,7 @@ def main(argv):
         return 0
     if cmd == "test":
         return cmd_test()
-    if cmd not in ("create", "run", "shell", "destroy"):
+    if cmd not in ("create", "run", "shell", "setup-shell", "destroy", "add", "sync", "status"):
         print(USAGE, file=sys.stderr)
         return 2
     root = project_root()
@@ -656,6 +1218,12 @@ def main(argv):
         return cmd_create(root)
     if cmd == "destroy":
         return cmd_destroy(root)
+    if cmd == "add":
+        return cmd_add(root, rest)
+    if cmd == "sync":
+        return cmd_sync(root)
+    if cmd == "status":
+        return cmd_status(root)
     return cmd_start(cmd, root, extra)
 
 

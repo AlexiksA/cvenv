@@ -227,7 +227,7 @@ class Isolation(unittest.TestCase):
         for s in ["echo 'x=1' >> cvenv.toml", "rm cvenv.toml", "mv cvenv.toml y"]:
             self.assertFails(self.inside(s), s)
         with open(f"{self.proj}/cvenv.toml") as f:
-            self.assertEqual(f.read(), cv.DEFAULT_TOML)
+            self.assertEqual(f.read(), cv.to_toml(cv.default_config()))
         self.assertOk(self.control("echo '# x' >> cvenv.toml"), "control")
 
     def test_e7_claude_and_mcp_readonly(self):
