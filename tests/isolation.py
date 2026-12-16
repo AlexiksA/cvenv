@@ -1,7 +1,8 @@
 """Isolation tests. Need rootless Podman. Run with `./cvenv test`.
 
 Every attack has a positive control that shows the same attack succeeding without
-the protection, using the same image, so a missing tool cannot fake a pass.
+the protection, using the same host tools and sandbox root, so a missing tool cannot
+fake a pass.
 Only dummy files with random markers are used."""
 import hashlib
 import os
@@ -74,7 +75,7 @@ class Isolation(unittest.TestCase):
             raise RuntimeError(f"cvenv create failed:\n{r.stdout}\n{r.stderr}")
         shutil.copytree(cls.proj, cls.ctrl, symlinks=True)
         cls.eid = cv.env_id(cls.proj)
-        cls.image = cv.names(cls.eid)["image"]
+        cls.level = cv.mcs_level(cls.eid)
         cls.destroyed = False
 
     @classmethod
@@ -85,15 +86,20 @@ class Isolation(unittest.TestCase):
         subprocess.run(["podman", "unshare", "rm", "-rf", cls.base])
 
     # -- helpers
+    def root(self):
+        """Sandbox root and host tools, as cvenv uses them; goes last before the command."""
+        return [f"--security-opt=label=level:{self.level}", *cv.host_root_args(self.eid),
+                *cv.rootfs_tail(self.eid)]
+
     def inside(self, script):
         return sh(self.proj, "shell", "--", "-c", script)
 
     def control(self, script, extra=(), project=True):
-        """Same image and user as cvenv, but without cvenv's protections."""
+        """Same root, tools and user as cvenv, but without cvenv's protections."""
         args = ["podman", "run", "--rm", "--network=none", "--userns=keep-id", *extra]
         if project:
             args += ["-v", f"{self.ctrl}:/work:Z", "-w", "/work"]
-        return subprocess.run([*args, self.image, "bash", "-c", script],
+        return subprocess.run([*args, *self.root(), "bash", "-c", script],
                               capture_output=True, text=True, timeout=180)
 
     def assertOk(self, r, msg=""):
@@ -107,7 +113,7 @@ class Isolation(unittest.TestCase):
         r = self.inside(f"cat {self.home_marker}")
         self.assertFails(r)
         self.assertNotIn(self.marker, r.stdout + r.stderr)
-        c = self.control("cat /m", extra=["-v", f"{self.home_marker}:/m:ro,z"], project=False)
+        c = self.control("cat /tmp/m", extra=["-v", f"{self.home_marker}:/tmp/m:ro,z"], project=False)
         self.assertOk(c, "control: a mounted marker must be readable")
         self.assertIn(self.marker, c.stdout)
 
@@ -136,7 +142,7 @@ class Isolation(unittest.TestCase):
         for k in ("CapPrm", "CapEff", "CapBnd", "CapAmb"):
             self.assertEqual(int(f[k], 16), 0, k)
         self.assertEqual(f["NoNewPrivs"], "1")
-        c = subprocess.run(["podman", "run", "--rm", "--network=none", self.image, "grep", "-E",
+        c = subprocess.run(["podman", "run", "--rm", "--network=none", *self.root(), "grep", "-E",
                             "^(CapBnd|NoNewPrivs):", "/proc/self/status"],
                            capture_output=True, text=True)
         cf = dict(line.split(":\t") for line in c.stdout.strip().splitlines())
@@ -165,6 +171,40 @@ class Isolation(unittest.TestCase):
         self.assertOk(self.inside("touch /work/owned"))
         self.assertEqual(os.stat(f"{self.proj}/owned").st_uid, os.getuid())
         os.unlink(f"{self.proj}/owned")
+
+    # ------------------------------------------------------------ host tools, read-only
+    def test_h1_host_tools_available(self):
+        r = self.inside("ls /usr/bin | wc -l; python3 -c 'print(6*7)'; git --version; "
+                        "readlink -f $(command -v python3); claude --version")
+        self.assertOk(r)
+        lines = r.stdout.splitlines()
+        self.assertEqual(int(lines[0]), len(os.listdir("/usr/bin")), "same /usr/bin as the host")
+        self.assertEqual(lines[1], "42")
+        self.assertEqual(lines[2], subprocess.run(["git", "--version"], capture_output=True,
+                                                  text=True).stdout.strip())
+        self.assertIn(f"{cv.CLAUDE_CODE_VERSION} (Claude Code)", r.stdout)
+
+    def test_h2_only_allowlisted_host_paths(self):
+        r = self.inside("ls -A /; echo ---; ls -A /home; echo ---; ls -A /var")
+        self.assertOk(r)
+        top, home, var = (set(x.split()) for x in r.stdout.split("---"))
+        self.assertEqual(top, set(cv.SKELETON_DIRS) - {"var/tmp", "home/cvenv"}
+                         | set(cv.SKELETON_LINKS))
+        self.assertEqual(home, {"cvenv"})
+        self.assertEqual(var, {"tmp"})
+        for p in ["/root", "/var/lib", "/var/log", "/boot", "/srv", "/mnt", "/media",
+                  f"/run/user/{os.getuid()}"]:
+            if os.path.exists(p):           # control: present on the host, absent inside
+                self.assertFails(self.inside(f"test -e {p}"), p)
+
+    def test_h3_host_dirs_readonly(self):
+        r = self.inside("awk '$5 ~ \"^/(usr|etc|opt|cvenv)$\" {print $5, $6}' /proc/self/mountinfo")
+        self.assertOk(r)
+        opts = dict(line.split() for line in r.stdout.splitlines())
+        for d in ["/usr", "/etc", "/cvenv"] + (["/opt"] if os.path.isdir("/opt") else []):
+            self.assertTrue(opts.get(d, "").startswith("ro"), f"{d}: {opts.get(d)}")
+            self.assertFails(self.inside(f"touch {d}/cvenv-x"), d)
+        self.assertOk(self.inside("touch /tmp/x"), "control: writes work where allowed")
 
     # ------------------------------------------------------------ escape through the project
     def test_e1_git_hooks(self):
@@ -216,7 +256,7 @@ class Isolation(unittest.TestCase):
             for p in (dummy, f"{dummy}/m"):
                 os.setxattr(p, "security.selinux", b"system_u:object_r:container_file_t:s0")
             c = subprocess.run(["podman", "run", "--rm", "--network=none",
-                                "-v", f"{self.proj}/.claude:/x:ro", self.image, "cat", "/x/m"],
+                                "-v", f"{self.proj}/.claude:/tmp/x:ro", *self.root(), "cat", "/tmp/x/m"],
                                capture_output=True, text=True)
             self.assertIn(self.marker, c.stdout, "control: by-name mount follows symlink")
         finally:
@@ -269,7 +309,7 @@ class Isolation(unittest.TestCase):
         os.close(ofd)
         r = subprocess.run(["podman", "unshare", sys.executable, "-I",
                             os.path.join(os.path.dirname(__file__), "helper_stage.py"),
-                            root, outside, self.image, level],
+                            root, outside, self.eid],
                            capture_output=True, text=True, timeout=120)
         lines = dict(line.split(" ", 1) for line in r.stdout.strip().splitlines())
         self.assertIn(self.marker, lines.get("byname", ""), f"control: {r.stdout}{r.stderr}")
@@ -298,7 +338,7 @@ class Isolation(unittest.TestCase):
     def ext(self, script):
         """Control: a container on the env's ordinary network (where only the proxy lives)."""
         return subprocess.run(["podman", "run", "--rm", "--network", cv.names(self.eid)["ext_network"],
-                               self.image, "bash", "-c", script],
+                               *self.root(), "bash", "-c", script],
                               capture_output=True, text=True, timeout=120)
 
     def assertProxyDenied(self, url):
@@ -381,7 +421,7 @@ class Isolation(unittest.TestCase):
             # Control: a container whose network routes to the host reaches the service.
             # (The proxy's bridge network reached it in one observation, so the proxy
             # must refuse such targets itself.)
-            c = subprocess.run(["podman", "run", "--rm", "--network=pasta", self.image, "curl",
+            c = subprocess.run(["podman", "run", "--rm", "--network=pasta", *self.root(), "curl",
                                 "-s", "-m", "5", f"http://host.containers.internal:{port}/"],
                                capture_output=True, text=True, timeout=60)
             self.assertIn(self.marker, c.stdout, "control: host service reachable from pasta")
@@ -412,7 +452,7 @@ class Isolation(unittest.TestCase):
         try:
             ip = cv.start_proxy(self.eid, ["localtest.me"])
             r = subprocess.run(["podman", "run", "--rm", "--network", n["network"],
-                                "--add-host", f"proxy:{ip}", self.image, "curl", "-sS", "-m", "10",
+                                "--add-host", f"proxy:{ip}", *self.root(), "curl", "-sS", "-m", "10",
                                 "-x", "http://proxy:3128", "-o", "/dev/null", "https://localtest.me/"],
                                capture_output=True, text=True, timeout=60)
             return r.stderr
@@ -505,7 +545,7 @@ class Isolation(unittest.TestCase):
         self.assertEqual(self._staging_mounts(), [], "staging mounts left behind")
 
     # ------------------------------------------------------------ step 3: setup mode, approval, plugins
-    PLUGIN = "rust-analyzer-lsp@claude-plugins-official"
+    PLUGIN = "frontend-design@claude-plugins-official"     # skills only: needs no binary
 
     def setup(self, script):
         return sh(self.proj, "setup-shell", "--", "-c", script)
@@ -530,11 +570,11 @@ class Isolation(unittest.TestCase):
             find = f"find / \\( -path /proc -o -path /sys \\) -prune -o -name {uniq} -print"
             self.assertIn(uniq, self.inside(find).stdout, "control: find locates the project file")
             r = self.setup(f"cat /config/.credentials.json; grep -rl {cred} /config; {find}; "
-                           "test -e /work && echo WORK_EXISTS; true")
+                           "test -n \"$(ls -A /work)\" && echo WORK_NOT_EMPTY; true")
             self.assertOk(r)
             self.assertNotIn(cred, r.stdout)
             self.assertNotIn(uniq, r.stdout)
-            self.assertNotIn("WORK_EXISTS", r.stdout)
+            self.assertNotIn("WORK_NOT_EMPTY", r.stdout)
             for s in ["echo x > /config/.credentials.json", "rm -f /config/.credentials.json",
                       "mv /config/.credentials.json /config/c2"]:
                 self.assertFails(self.setup(s), s)
@@ -607,7 +647,8 @@ class Isolation(unittest.TestCase):
         self.assertIn("content_sha256", toml_before)
         r, before = self._plugin_lines()
         self.assertOk(r)
-        self.assertEqual(before, [f"plugin      {self.PLUGIN} 1.0.0: ok"])
+        self.assertEqual(len(before), 1)
+        self.assertRegex(before[0], rf"^plugin +{self.PLUGIN} \S*: ok$")
         self.assertOk(sh(self.proj, "destroy", input="y\n"))
         self.assertOk(sh(self.proj, "create", input="y\n", timeout=900), "create")
         r, missing = self._plugin_lines()
@@ -622,7 +663,7 @@ class Isolation(unittest.TestCase):
     def test_s6_tampered_plugin_is_removed(self):
         self._ensure_plugin()
         self.assertOk(sh(self.proj, "sync", timeout=600))
-        r = self.inside("f=$(find /config/plugins/cache -type f -path '*rust-analyzer-lsp*' | sort | head -1)"
+        r = self.inside("f=$(find /config/plugins/cache -type f -path '*frontend-design*' | sort | head -1)"
                         " && echo '# tampered' >> \"$f\" && echo \"$f\"")
         self.assertOk(r)
         r, lines = self._plugin_lines()

@@ -9,7 +9,8 @@ Read `PLAN.md` before designing or changing anything about mounts, networking, c
 - Step 0 (preflight) passed on 2026-12-15: Podman 5.8.9, rootless, netavark, crun 1.30, cgroups v2, SELinux Enforcing, subuid/subgid present, Python 3.14.10.
 - Step 1 (file isolation) done on 2026-12-15 and approved.
 - Step 2 (network) done on 2026-12-16 and approved.
-- Step 3 (plugins) on 2026-12-16: `cvenv.toml` parsing and approval, setup mode, `add`, `sync`, `status`, `setup-shell`. 47 unit tests and 33 isolation tests pass. Open: the Rust dependency decision (owner). Results are under "Step 3 result" in `PLAN.md`.
+- Step 3 (plugins) done on 2026-12-16.
+- Design change on 2026-12-16 (owner decision): cvenv isolates what plugins, skills and MCP servers can trigger, not the toolchain. Claude in the sandbox uses the host's own tools, read-only. No language is hard-coded. 47 unit tests and 36 isolation tests pass. See "Host tools" in `PLAN.md`. Next: step 4, plus the owner's decision on tools installed in `$HOME`.
 - Language decided: Python (owner cares only about the finished tool; zero dependencies fits the threat model).
 - Git: `main` holds the baseline; work happens on `dev`.
 - The owner approved the overall approach: one small script, rootless Podman, only the project mounted, a domain allowlist, plugins recorded in a committed file. The details in `PLAN.md` are proposals. If one turns out wrong, say so and propose a change.

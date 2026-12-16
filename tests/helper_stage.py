@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _load import load_cvenv  # noqa: E402
 
 cv = load_cvenv()
-root, outside, image, label_level = sys.argv[1:5]
+root, outside, eid = sys.argv[1:4]
+label_level = cv.mcs_level(eid)
 
 root_fd = cv.open_root(root)
 fds = cv.collect_protected(root_fd)
@@ -24,7 +25,8 @@ try:
     def cat(label, src):
         r = subprocess.run(["podman", "run", "--rm", "--network=none", "--userns=keep-id",
                             f"--security-opt=label=level:{label_level}",
-                            "-v", f"{src}:/x:ro", image, "cat", "/x/m"],
+                            "-v", f"{src}:/tmp/x:ro", *cv.host_root_args(eid),
+                            *cv.rootfs_tail(eid), "cat", "/tmp/x/m"],
                            capture_output=True, text=True)
         print(label, (r.stdout.strip() or r.stderr.strip()).replace("\n", " "))
 

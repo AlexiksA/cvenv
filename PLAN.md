@@ -127,7 +127,7 @@ HTTP_PROXY=http://proxy:3128
 ```
 
 - Install a pinned version with `npm install -g @anthropic-ai/claude-code@X.Y.Z` **[docs]**. The image build itself uses the host's normal network, so keep the Containerfile short and pin the base image by digest.
-- Include `git`, `curl`, `ripgrep`, the Rust toolchain, `rust-analyzer` and `clangd`.
+- ~~Include `git`, `curl`, `ripgrep`, the Rust toolchain, `rust-analyzer` and `clangd`.~~ Replaced by read-only host tools (see "Host tools" under the build order).
 - Sign-in: open the printed URL in the host browser and paste the code back **[docs]**.
 - Don't use Claude Code's Bash sandbox inside the container. The docs say it isn't a security boundary **[docs]**, and it would likely need a weaker container to nest.
 - An older GitHub issue (anthropics/claude-code #36172) says skills under a custom `CLAUDE_CONFIG_DIR` aren't found. **[check]**
@@ -242,6 +242,15 @@ Build `cvenv.toml`, approval, `add`, `sync` and `status`. Decide the Rust depend
 - The image is labelled with its Claude Code version. If `cvenv.toml` asks for another version, run and setup refuse until `create` rebuilds.
 - Done criterion met: `test_s5` destroys the env, runs `create` plus `sync`, and gets the same plugin list and hashes. `test_s3` shows a changed allowlist is refused until approved, and works once approved.
 - **Rust dependencies: still open, waiting for the owner's decision.**
+
+**Host tools (design change, 2026-12-16, owner decision).** The purpose is to isolate what plugins, skills and MCP servers can trigger, not to ship a toolchain. Plugins act through Claude (skills are instructions Claude runs, hooks and MCP/LSP servers are its child processes), so Claude's commands must stay inside the sandbox. They now run on the host's own tools:
+- The container root is a skeleton in the state dir: empty dirs and `bin`/`lib`/`lib64`/`sbin` links into `/usr`. Host `/usr`, `/etc` and `/opt` are bind-mounted read-only. Nothing else of the host is visible (no `/home`, `/root`, `/var`, `/mnt`, `/media`, `/srv`, `/boot`, `/run`). `/tmp`, `/var/tmp`, `/run` and home are private tmpfs mounts. Tests `h1` to `h3` cover this.
+- The Debian image is now only used to fetch the pinned Claude Code binary (a single native ELF), which is copied to the state dir and mounted at `/cvenv`. The Rust toolchain and `clangd` are gone. The proxy keeps its own image.
+- **SELinux finding:** `container_t` can read and run `bin_t`/`lib_t`/`usr_t`/`etc_t`, but not `cert_t` (all of `/etc/pki`). `create` copies the public part of `/etc/pki` (readable files and links, no `private` dirs) into the state dir and mounts it over `/etc/pki`. Host CA updates need a new `create`. Other host files the policy denies stay denied, which is an extra filter.
+- Requires a merged-`/usr` host (preflight checks this). The plugin probe runs on host `python3`, which `cvenv` already needs.
+- crun creates mountpoints in the root before it goes read-only. All of cvenv's own mountpoints already exist in the skeleton, and tests mount under `/tmp`.
+- **Not yet decided:** tools installed in `$HOME` (`~/.cargo/bin`, `~/.local/bin`, nvm, pyenv) are not visible. Some of those dirs hold tokens, so any opt-in must be explicit, read-only and approval-gated.
+- Test plugin is now `frontend-design` (skills only, needs no binary).
 
 ### Step 4: Hardening
 

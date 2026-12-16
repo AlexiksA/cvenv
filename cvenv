@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import shlex
 import signal
 import stat
@@ -31,11 +32,14 @@ BASE_IMAGE = ("docker.io/amd64/debian@sha256:"
 CLAUDE_CODE_VERSION = "2.1.348"          # written into new cvenv.toml files
 
 
+CLAUDE_IN_IMAGE = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+
+
 def containerfile(version):
+    """Only used to fetch the pinned Claude Code binary; the sandbox runs on host tools."""
     return f"""FROM {BASE_IMAGE}
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep procps \\
-      nodejs npm rustc cargo rust-analyzer clangd \\
+ && apt-get install -y --no-install-recommends ca-certificates nodejs npm \\
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @anthropic-ai/claude-code@{validate_version(version)} && npm cache clean --force
 LABEL cvenv.claude_code="{version}"
@@ -74,6 +78,14 @@ PROTECTED = [
     ("toml", "cvenv.toml", "cvenv.toml", "f", True),
 ]
 READ_WRITE = {"git"}
+# The sandbox's root is a skeleton we own. Host tools come from these host directories,
+# mounted read-only. Nothing else of the host is visible: no /home, /root, /var, /mnt,
+# /media, /srv, /boot, /run.
+HOST_RO_DIRS = ["/usr", "/etc", "/opt"]
+SKELETON_DIRS = ["usr", "etc", "opt", "proc", "sys", "dev", "run", "tmp", "var", "var/tmp",
+                 "home", "home/cvenv", "work", "config", "cvenv"]
+SKELETON_LINKS = {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib64": "usr/lib64"}
+SANDBOX_PATH = "/cvenv:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
 SYSTEM_DIRS = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc",
                "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"]
 HOME_SECRETS = [".ssh", ".gnupg", ".config", ".claude", ".local", ".mozilla", ".pki",
@@ -141,6 +153,131 @@ def stage_dir(eid):
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise CvenvError(f"{rt} is not a private directory owned by you")
     return os.path.join(rt, "cvenv", eid, "stage")
+
+
+# ---------------------------------------------------------------- host root
+
+def rootfs_dir(eid):
+    return os.path.join(state_dir(eid), "rootfs")
+
+
+def claude_dir(eid):
+    return os.path.join(state_dir(eid), "claude")
+
+
+def pki_dir(eid):
+    return os.path.join(state_dir(eid), "pki")
+
+
+def copy_pki(eid):
+    """SELinux keeps container_t out of the host's cert_t files in /etc/pki, so give the
+    sandbox a copy of the public part: readable files and links, no 'private' dirs."""
+    dst = pki_dir(eid)
+    if os.path.lexists(dst):
+        shutil.rmtree(dst)
+    os.makedirs(dst, mode=0o755)
+    if not os.path.isdir("/etc/pki"):
+        return
+    for dp, dns, fns in os.walk("/etc/pki"):
+        rel = os.path.relpath(dp, "/etc/pki")
+        dns[:] = [d for d in dns if d != "private" and not os.path.islink(os.path.join(dp, d))
+                  and os.access(os.path.join(dp, d), os.R_OK | os.X_OK)]
+        for d in dns:
+            os.makedirs(os.path.join(dst, rel, d), mode=0o755, exist_ok=True)
+        for f in fns + [d for d in os.listdir(dp) if os.path.islink(os.path.join(dp, d))
+                        and os.path.isdir(os.path.join(dp, d))]:
+            src, out = os.path.join(dp, f), os.path.join(dst, rel, f)
+            if os.path.lexists(out):
+                continue
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), out)
+            elif os.path.isfile(src) and os.access(src, os.R_OK):
+                shutil.copyfile(src, out)
+                os.chmod(out, 0o644)
+
+
+def check_host_layout():
+    """The skeleton links /bin, /lib... into /usr, so the host must have a merged /usr."""
+    for name, target in SKELETON_LINKS.items():
+        p = "/" + name
+        if os.path.lexists(p) and os.path.realpath(p) != os.path.realpath("/" + target):
+            raise CvenvError(f"host {p} is not a link into /usr; only merged-/usr hosts are supported")
+    for d in ("/usr", "/etc"):
+        if not os.path.isdir(d):
+            raise CvenvError(f"host {d} is missing")
+
+
+def host_root_args(eid):
+    args = []
+    for d in HOST_RO_DIRS:
+        if os.path.isdir(d):
+            args += ["-v", f"{os.path.realpath(d)}:{d}:ro"]
+    if os.path.isdir("/etc/pki"):
+        args += ["-v", f"{pki_dir(eid)}:/etc/pki:ro"]
+    return args + ["-v", f"{claude_dir(eid)}:/cvenv:ro", "-e", f"PATH={SANDBOX_PATH}",
+                   "--mount", "type=tmpfs,destination=/tmp,tmpfs-mode=1777"]
+
+
+def rootfs_tail(eid):
+    return ["--rootfs", rootfs_dir(eid)]
+
+
+def build_rootfs(eid):
+    """Create the skeleton root: empty directories and /usr links, nothing else."""
+    root = rootfs_dir(eid)
+    if os.path.lexists(root):
+        shutil.rmtree(root)
+    os.makedirs(root, mode=0o755)
+    for d in SKELETON_DIRS:
+        os.makedirs(os.path.join(root, d), mode=0o755, exist_ok=True)
+    for d in ("tmp", "var/tmp"):
+        os.chmod(os.path.join(root, d), 0o1777)
+    for name, target in SKELETON_LINKS.items():
+        os.symlink(target, os.path.join(root, name))
+
+
+def claude_version(eid):
+    try:
+        with open(os.path.join(claude_dir(eid), "VERSION")) as f:
+            v = f.read().strip()
+        return v if os.path.isfile(os.path.join(claude_dir(eid), "claude")) else None
+    except FileNotFoundError:
+        return None
+
+
+def fetch_claude(eid, version):
+    """Copy the pinned Claude Code binary out of the fetch image into the state dir."""
+    if claude_version(eid) == version:
+        return
+    d = claude_dir(eid)
+    tmp = d + ".tmp"
+    if os.path.lexists(tmp):
+        shutil.rmtree(tmp)
+    os.makedirs(tmp, mode=0o755)
+    cid = run_podman(["create", "--label", f"{LABEL_KEY}={eid}", names(eid)["image"],
+                      "true"]).stdout.strip()
+    try:
+        run_podman(["cp", f"{cid}:{CLAUDE_IN_IMAGE}", os.path.join(tmp, "claude")])
+    finally:
+        run_podman(["rm", "-f", cid], check=False)
+    with open(os.path.join(tmp, "claude"), "rb") as f:
+        if f.read(4) != b"\x7fELF":
+            raise CvenvError("fetched Claude Code is not an ELF binary")
+    os.chmod(os.path.join(tmp, "claude"), 0o755)
+    with open(os.path.join(tmp, "VERSION"), "w") as f:
+        f.write(version + "\n")
+    if os.path.lexists(d):
+        shutil.rmtree(d)
+    os.rename(tmp, d)
+
+
+def label_state(eid):
+    for d in (rootfs_dir(eid), claude_dir(eid), pki_dir(eid)):
+        fd = open_root(d)
+        try:
+            relabel_tree(fd, selinux_label(eid))
+        finally:
+            os.close(fd)
 
 
 # ---------------------------------------------------------------- checks
@@ -246,6 +383,7 @@ def preflight():
         raise CvenvError("SELinux must be enforcing")
     if os.getuid() == 0:
         raise CvenvError("do not run cvenv as root")
+    check_host_layout()
 
 
 # ---------------------------------------------------------------- network
@@ -647,7 +785,7 @@ def base_args(eid, network_args, name=True):
         "--init", "--userns=keep-id", "--cap-drop=all",
         "--security-opt=no-new-privileges",
         f"--security-opt=label=level:{mcs_level(eid)}",
-        "--read-only", "--tmpfs", "/tmp",
+        "--read-only", *host_root_args(eid),
         "--mount", f"type=tmpfs,destination={HOME_IN},tmpfs-mode=0700,U=true",
         "--pids-limit=2048", "--memory=8g", *network_args,
         "-v", f"{n['volume']}:{CONFIG_IN}:Z,U",
@@ -674,7 +812,7 @@ def run_args(eid, staged, cmd, tty, proxy_ip):
     args += ["-w", WORKDIR]
     if tty:
         args += ["-it"]
-    return args + [names(eid)["image"], *cmd]
+    return args + rootfs_tail(eid) + list(cmd)
 
 
 def empty_credentials(eid):
@@ -697,7 +835,7 @@ def setup_args(eid, cmd, tty, proxy_ip):
     args = base_args(eid, proxy_net(eid, proxy_ip)) + hide_login(eid) + ["-w", HOME_IN]
     if tty:
         args += ["-it"]
-    return args + [names(eid)["image"], *cmd]
+    return args + rootfs_tail(eid) + list(cmd)
 
 
 def check_proxy_ip(ip):
@@ -738,44 +876,58 @@ def inner(mode, root, proxy_ip, cmd):
 # Runs in the container (our code, not the plugin's). Reports marketplaces and, for each
 # user-scope plugin, a SHA-256 over its installed directory: names, file contents,
 # executable bits and symlink targets. That is the code that will run, whatever its source.
-PROBE_JS = r"""
-const fs = require('fs'), path = require('path'), crypto = require('crypto'),
-      cp = require('child_process');
-const P = '/config/plugins';
-const rd = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return null; } };
-function treeHash(root) {
-  const h = crypto.createHash('sha256');
-  const rec = rel => {
-    for (const n of fs.readdirSync(path.join(root, rel)).sort()) {
-      if (rel === '' && n === '.git') continue;
-      const r = rel ? rel + '/' + n : n, abs = path.join(root, r), st = fs.lstatSync(abs);
-      if (st.isSymbolicLink()) h.update('l\0' + r + '\0' + fs.readlinkSync(abs) + '\0');
-      else if (st.isDirectory()) { h.update('d\0' + r + '\0'); rec(r); }
-      else if (st.isFile()) h.update('f\0' + r + '\0' + ((st.mode & 0o111) ? 'x' : '-') + '\0' +
-        crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') + '\0');
-      else h.update('o\0' + r + '\0');
-    }
-  };
-  rec('');
-  return h.digest('hex');
-}
-const out = { marketplaces: {}, plugins: {} };
-for (const [k, v] of Object.entries(rd(P + '/known_marketplaces.json') || {})) {
-  let branch = '';
-  try { branch = cp.execFileSync('git', ['-C', v.installLocation, 'symbolic-ref', '--short',
-        '-q', 'HEAD']).toString().trim(); } catch (e) {}
-  const s = v.source || {};
-  out.marketplaces[k] = { kind: String(s.source || ''), repo: String(s.repo || ''),
-                          ref: String(s.ref || ''), branch };
-}
-for (const [id, arr] of Object.entries((rd(P + '/installed_plugins.json') || {}).plugins || {})) {
-  const e = (arr || []).find(x => x.scope === 'user');
-  if (!e) continue;
-  let hash = 'error';
-  try { hash = treeHash(e.installPath); } catch (err) {}
-  out.plugins[id] = { version: String(e.version || ''), hash };
-}
-console.log(process.argv[1] + JSON.stringify(out));
+PROBE_PY = r"""
+import hashlib, json, os, stat, subprocess, sys
+P = "/config/plugins"
+def rd(f):
+    try:
+        with open(f) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+def tree_hash(root):
+    h = hashlib.sha256()
+    def rec(rel):
+        for n in sorted(os.listdir(os.path.join(root, rel))):
+            if rel == "" and n == ".git":
+                continue
+            r = rel + "/" + n if rel else n
+            a = os.path.join(root, r)
+            st = os.lstat(a)
+            if stat.S_ISLNK(st.st_mode):
+                h.update(("l\0" + r + "\0" + os.readlink(a) + "\0").encode())
+            elif stat.S_ISDIR(st.st_mode):
+                h.update(("d\0" + r + "\0").encode())
+                rec(r)
+            elif stat.S_ISREG(st.st_mode):
+                with open(a, "rb") as fh:
+                    d = hashlib.sha256(fh.read()).hexdigest()
+                x = "x" if st.st_mode & 0o111 else "-"
+                h.update(("f\0" + r + "\0" + x + "\0" + d + "\0").encode())
+            else:
+                h.update(("o\0" + r + "\0").encode())
+    rec("")
+    return h.hexdigest()
+out = {"marketplaces": {}, "plugins": {}}
+for k, v in (rd(P + "/known_marketplaces.json") or {}).items():
+    try:
+        branch = subprocess.run(["git", "-C", v["installLocation"], "symbolic-ref", "--short",
+                                 "-q", "HEAD"], capture_output=True, text=True).stdout.strip()
+    except Exception:
+        branch = ""
+    s = v.get("source") or {}
+    out["marketplaces"][k] = {"kind": str(s.get("source", "")), "repo": str(s.get("repo", "")),
+                              "ref": str(s.get("ref", "")), "branch": branch}
+for pid, arr in ((rd(P + "/installed_plugins.json") or {}).get("plugins") or {}).items():
+    e = next((x for x in arr or [] if x.get("scope") == "user"), None)
+    if not e:
+        continue
+    try:
+        hsh = tree_hash(e["installPath"])
+    except Exception:
+        hsh = "error"
+    out["plugins"][pid] = {"version": str(e.get("version", "")), "hash": hsh}
+print(sys.argv[1] + json.dumps(out))
 """
 
 
@@ -802,7 +954,7 @@ def parse_probe(stdout, nonce):
 
 
 def probe_cmd(nonce):
-    return ["node", "-e", PROBE_JS, nonce]
+    return ["python3", "-I", "-c", PROBE_PY, nonce]
 
 
 def setup_container(eid, ip, script):
@@ -955,7 +1107,7 @@ def cmd_status(root):
         print("cvenv.toml  missing")
         return 1
     print(f"cvenv.toml  {'approved' if approved_text(eid) == text else 'NOT APPROVED'}")
-    print(f"claude_code {cfg['claude_code']} (image: {image_version(eid) or 'not built'})")
+    print(f"claude_code {cfg['claude_code']} (installed: {claude_version(eid) or 'not built'})")
     print("run mode    " + ", ".join(RUN_DOMAINS + cfg["extra_run_domains"]))
     print("setup mode  " + ", ".join(SETUP_DOMAINS))
     if not exists("volume", n["volume"]):
@@ -963,7 +1115,7 @@ def cmd_status(root):
         return 1
     nonce = f"@@cvenv-{secrets.token_hex(8)}@@"
     r = run_podman(base_args(eid, ["--network=none"], name=False) + hide_login(eid) +
-                   [n["image"], *probe_cmd(nonce)], check=False)
+                   rootfs_tail(eid) + probe_cmd(nonce), check=False)
     if r.returncode != 0:
         raise CvenvError(f"reading plugin state failed: {r.stderr.strip()[-500:]}")
     state = parse_probe(r.stdout, nonce)
@@ -1023,6 +1175,10 @@ def cmd_create(root):
                        check=False, input=cf, capture_output=False)
         if r.returncode != 0:
             raise CvenvError(f"image build failed: {img}")
+    fetch_claude(eid, cfg["claude_code"])
+    build_rootfs(eid)
+    copy_pki(eid)
+    label_state(eid)
     if not exists("volume", n["volume"]):
         run_podman(["volume", "create", "--label", f"{LABEL_KEY}={eid}", n["volume"]])
     if not exists("network", n["network"]):
@@ -1034,23 +1190,19 @@ def cmd_create(root):
     return 0
 
 
-def image_version(eid):
-    r = run_podman(["image", "inspect", "--format", '{{index .Labels "cvenv.claude_code"}}',
-                    names(eid)["image"]], check=False)
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
 @contextlib.contextmanager
 def env_session(eid, cfg, domains):
     """One active session per env: lock, orphan cleanup, proxy, and cleanup on any exit."""
     n = names(eid)
-    for kind, key in (("image", "image"), ("image", "proxy_image"), ("volume", "volume"),
+    for kind, key in (("image", "proxy_image"), ("volume", "volume"),
                       ("network", "network"), ("network", "ext_network")):
         if not exists(kind, n[key]):
             raise CvenvError(f"{kind} {n[key]} is missing: run 'cvenv create'")
-    if image_version(eid) != cfg["claude_code"]:
-        raise CvenvError(f"image has Claude Code {image_version(eid)}, cvenv.toml wants "
+    if claude_version(eid) != cfg["claude_code"]:
+        raise CvenvError(f"env has Claude Code {claude_version(eid)}, cvenv.toml wants "
                          f"{cfg['claude_code']}: run 'cvenv create' to rebuild")
+    if not os.path.isdir(os.path.join(rootfs_dir(eid), "usr")):
+        raise CvenvError("sandbox root is missing: run 'cvenv create'")
     os.makedirs(stage_dir(eid), mode=0o700, exist_ok=True)
     os.makedirs(state_dir(eid), mode=0o700, exist_ok=True)
     lock = open(os.path.join(state_dir(eid), "lock"), "w")
@@ -1166,13 +1318,13 @@ def cmd_destroy(root):
         os.rmdir(sdir)
         os.rmdir(os.path.dirname(sdir))
     sd = state_dir(eid)
-    if os.path.isdir(sd):
-        for name in ("lock", "squid.conf", "approved.toml", "empty-credentials"):
-            if os.path.lexists(os.path.join(sd, name)):
-                os.unlink(os.path.join(sd, name))
-        if os.path.isdir(os.path.join(sd, "build")):
-            os.rmdir(os.path.join(sd, "build"))
-        os.rmdir(sd)
+    if os.path.lexists(sd):
+        base = os.path.realpath(os.path.dirname(sd))
+        st = os.lstat(sd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
+                os.path.dirname(os.path.realpath(sd)) != base:
+            raise CvenvError(f"{sd} is not this env's own state directory; stopping")
+        shutil.rmtree(sd)       # only cvenv's files: skeleton, Claude binary, approval
     print("removed")
     return 0
 

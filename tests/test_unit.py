@@ -229,7 +229,7 @@ claude_code = "2.1.348"
 extra_run_domains = ["index.crates.io"]
 
 [[plugin]]
-name = "rust-analyzer-lsp"
+name = "frontend-design"
 marketplace = "claude-plugins-official"
 source = "anthropics/claude-plugins-official"
 ref = "main"
@@ -280,7 +280,7 @@ class TestConfig(unittest.TestCase):
         self.bad(GOOD.replace(H, H[:-1]), "64 hex")
         self.bad(GOOD.replace('ref = "main"', 'ref = "../main"'), "invalid ref")
         self.bad(GOOD.replace('ref = "main"', 'ref = "-c core.x=y"'), "invalid ref")
-        self.bad(GOOD.replace('name = "rust-analyzer-lsp"', 'name = "A b"'), "invalid plugin name")
+        self.bad(GOOD.replace('name = "frontend-design"', 'name = "A b"'), "invalid plugin name")
         self.bad(GOOD.replace("anthropics/claude-plugins-official", "https://x/y"), "")
 
     def test_reserved_marketplace(self):
@@ -289,7 +289,7 @@ class TestConfig(unittest.TestCase):
         self.bad(GOOD.replace('ref = "main"', 'ref = "' + "a" * 40 + '"'), "cannot be pinned")
 
     def test_marketplace_consistency(self):
-        two = GOOD + GOOD[GOOD.index("[[plugin]]"):].replace("rust-analyzer-lsp", "other")
+        two = GOOD + GOOD[GOOD.index("[[plugin]]"):].replace("frontend-design", "other")
         cv.parse_config(two)
         self.bad(two.replace('ref = "main"', 'ref = "v1"', 1), "disagree")
         self.bad(GOOD + GOOD[GOOD.index("[[plugin]]"):], "duplicate plugin")
@@ -304,7 +304,7 @@ class TestConfig(unittest.TestCase):
                               .replace(H, "cd" * 32))
         lines = "\n".join(cv.security_summary(old, new))
         self.assertIn("NEW DOMAIN reachable in run mode: evil.com", lines)
-        self.assertIn("PLUGIN CHANGED rust-analyzer-lsp@claude-plugins-official", lines)
+        self.assertIn("PLUGIN CHANGED frontend-design@claude-plugins-official", lines)
         self.assertIn("NEW PLUGIN", "\n".join(cv.security_summary(None, old)))
 
 
